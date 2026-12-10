@@ -9,10 +9,7 @@ import com.google.ortools.linearsolver.MPConstraint;
 import com.google.ortools.linearsolver.MPObjective;
 import dat.EnumSeq;
 import dat.Enumerable;
-import dat.phylo.IdxTree;
-import dat.phylo.PhyloBN;
-import dat.phylo.Tree;
-import dat.phylo.TreeInstance;
+import dat.phylo.*;
 import dat.pog.POAGraph;
 import java.io.*;
 import java.util.*;
@@ -83,7 +80,7 @@ public class Mip {
         this.createTreeNeighbourAlphaPen();
         this.nodesForcedToZero = findNodesSetToZero();
         this.insertionPoints = findInsertionPoints();
-        fitKernalParams();
+        fitKernelParams();
 
 
     }
@@ -236,7 +233,7 @@ public class Mip {
         return result;
     }
 
-    private void fitKernalParams() {
+    private void fitKernelParams() {
         List<List<Integer>> leafEdgePairs = getLeafEdgePairs();
         int[] edges = sortDistinctLeafEdges(leafEdgePairs);
         List<List<Integer>> edgesUsed = collectEdges(edges, leafEdgePairs);
@@ -245,12 +242,107 @@ public class Mip {
         int[] blockOfEdges = groupEdgesBySite.get(0);
         int[] blockSize = groupEdgesBySite.get(1);
         int nBlocks = blockSize.length;
+        int nLeaves = tree.getNLeaves();
+        int[] leafIndices = tree.getLeaves();
 
         HashMap<Integer, Integer> depth = new HashMap<>();
         for (int i = 0; i < tree.getSize(); i++) {
             depth.put(i, tree.getDepth(i));
         }
-        System.out.println(depth);
+
+        HashMap<Integer, Integer> leafNumber = new HashMap<>();
+        for (int i = 0; i < nLeaves; i++) {
+
+            leafNumber.put(leafIndices[i], i);
+        }
+
+        double[][] dist = new double[nLeaves][nLeaves];
+        for (int ancIdx : tree.getAncestors()) {
+            LinkedList<LinkedList<Integer>> groups = new LinkedList<>();
+            for (int i = 0; i < tree.getChildren(ancIdx).length; i++) {
+                groups.add(new LinkedList<>());
+            }
+
+            int numChildren = 0;
+            for (int childIdx : tree.getChildren(ancIdx)) {
+                Set<Integer> subTreeIndices = tree.getSubtreeIndices(childIdx);
+                for (Integer idx : subTreeIndices) {
+                    if (tree.isLeaf(idx)) {
+                        groups.get(numChildren).add(leafNumber.get(idx));
+
+                    }
+
+                }
+                numChildren++;
+            }
+
+            for (int g1 =0; g1 < groups.size(); g1++) {
+                for (int g2 = g1 + 1; g2 < groups.size(); g2++) {
+                    for (int i : groups.get(g1)) {
+                        for (int j : groups.get(g2)) {
+                            double d = depth.get(leafIndices[i]) + depth.get(leafIndices[j]) - 2 * depth.get(ancIdx);
+                            dist[i][j] = d;
+                            dist[j][i] = d;
+                        }
+                    }
+                }
+            }
+        }
+
+
+
+        HashMap<Integer, Double> table = new HashMap<>();
+        int bestKey = -1;
+        double bestValue = Double.NEGATIVE_INFINITY;
+
+        double[] taus = {0.1, 0.15, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12};
+        double[] alphas= {0.001, 0.003, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0};
+        for (double tau : taus) {
+            // support[i][e] = how strongly the other leaves vote for edge e, seen from the parent
+            // of leaf i. Leaf j votes with weight exp(-d / tau) for every edge it uses, where d is
+            // the distance from the parent of leaf i to leaf j (leaf i itself does not vote).
+            double[][] support = new double[nLeaves][nEdges];
+            for (int i = 0; i < nLeaves; i++) {
+                for (int j = 0; j < nLeaves; j++) {
+                    if (i == j) {
+                        continue;
+                    }
+                    double d = dist[i][j] - 1.0;
+                    double weight = Math.exp(-d / tau);
+                    for (int e : edgesUsed.get(j)) {
+                        support[i][e] += weight;
+                    }
+                }
+            }
+
+            double[][] total = new double[nLeaves][nBlocks];
+            for (int i = 0; i < nLeaves; i++) {
+                for (int e = 0; e < nEdges; e++) {
+                    total[i][blockOfEdges[e]] += support[i][e];
+                }
+            }
+
+            for (double alpha : alphas) {
+                double logLikelihood = 0.0;
+                for (int i = 0; i < nLeaves; i++) {
+                    for (int e : edgesUsed.get(i)) {
+                        int g = blockOfEdges[e];
+                        double p = (support[i][e] + alpha / blockSize[g]) / (total[i][g] + alpha);
+                        logLikelihood += Math.log(p);
+                    }
+                }
+                table.put((int) (tau * 10000 + alpha * 100), logLikelihood);
+                if (logLikelihood > bestValue) {
+                    bestValue = logLikelihood;
+                    bestKey = (int) (tau * 10000 + alpha * 100);
+                }
+            }
+
+            System.out.println("tau = " + tau + ", best alpha = " + (bestKey % 100) / 100.0 + ", log-likelihood = " + bestValue);
+        }
+
+
+
     }
 
 
