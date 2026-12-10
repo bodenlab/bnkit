@@ -34,6 +34,7 @@ public class Mip {
     private static final int NON_GAP = 1;
     private static final int VIRTUAL_START = -1;
     private static final int DEFAULT_GAP_PENALTY = 2;
+    private static final int VIRTUAL_NODES = 2;
 
     private final HashMap<Integer, Integer[]> extantBinarySeqs;
     private final POAGraph alnPog;
@@ -56,7 +57,9 @@ public class Mip {
     private final HashMap<DiffKey, MPVariable> diff = new HashMap<>();
     private final int virtualEndIdx;
     private final HashSet<Integer> deadNodes;
+    private final HashSet<Integer> gapFreeCols;
     HashMap<Integer, Set<Integer>> nodesForcedToZero;
+    HashMap<Integer, Integer> insertionPoints;
 
     public Mip(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln, String solverName, String substModelName,
                int nThreads, boolean useBranchLengths) {
@@ -74,9 +77,14 @@ public class Mip {
         this.nodeWeights = new int[nPos];
         this.virtualEndIdx = nPos;
         Arrays.fill(this.nodeWeights, 1);
-        this.deadNodes = this.identifyDeadNodes();
+        this.deadNodes = this.identifyGapOnlyColumns();
+        this.gapFreeCols = this.identifyGapFreeColumns();
         this.identifyNodesToSkip();
         this.createTreeNeighbourAlphaPen();
+        this.nodesForcedToZero = findNodesSetToZero();
+        this.insertionPoints = findInsertionPoints();
+        fitKernalParams();
+
 
     }
 
@@ -85,7 +93,7 @@ public class Mip {
      * and will be skipped in the MIP model.
      * @return A set of indices representing the dead columns in the alignment.
      */
-    private HashSet<Integer> identifyDeadNodes() {
+    private HashSet<Integer> identifyGapOnlyColumns() {
 
         HashSet<Integer> deadNodes = new HashSet<>();
         for (int i = 0; i < nPos; i++) {
@@ -95,6 +103,22 @@ public class Mip {
         }
 
         return deadNodes;
+    }
+
+    /**
+     * Identify columns in the alignment that have no gap characters.
+     * @return A set of indices representing the gap-free columns in the alignment.
+     */
+    private HashSet<Integer> identifyGapFreeColumns() {
+
+        HashSet<Integer> gapFreeColumns = new HashSet<>();
+        for (int i = 0; i < nPos; i++) {
+            if (aln.getOccupancy(i) == aln.getHeight()) {
+                gapFreeColumns.add(i);
+            }
+        }
+
+        return gapFreeColumns;
     }
 
     private void identifyNodesToSkip() {
@@ -128,6 +152,136 @@ public class Mip {
         }
 
         //System.out.println("Skipping " + nodesToSkip.toArray().length + " " + nodesConnectedToPreviousNode.toArray().length);
+    }
+
+    private int[] sortDistinctLeafEdges(List<List<Integer>> leafEdgePairs) {
+
+        HashSet<Integer> distinct = new HashSet<>();
+        for (List<Integer> pairs : leafEdgePairs) {
+            distinct.addAll(pairs);
+        }
+        return distinct.stream().sorted().mapToInt(Integer::intValue).toArray();
+    }
+
+    /**
+     * list of (a, b) pairs, sorted by a then b, so the out-edges of one site are
+     *                next to each other
+     * @return
+     */
+    private List<List<Integer>> getLeafEdgePairs() {
+        List<List<Integer>> leafEdgePairs = new LinkedList<>();
+        for (String i : tree.getNames()) {
+            int seqIndex = tree.getIndex(i);
+            List<Integer> pairs = new LinkedList<>();
+            HashMap<Integer, ArrayList<Integer>> outEdges = recordLeafEdges(seqIndex);
+            for (Integer start : outEdges.keySet()) {
+                for (Integer end : outEdges.get(start)) {
+                    pairs.add(start * (aln.getWidth() + VIRTUAL_NODES) + end);
+                }
+            }
+            leafEdgePairs.add(pairs);
+        }
+
+        return leafEdgePairs;
+    }
+
+    /**
+     *  uses[i] = list of indexes into `edges` that leaf i uses
+     * @param sortedEdges
+     * @param leafEdgePairs
+     * @return
+     */
+    private List<List<Integer>> collectEdges(int[] sortedEdges, List<List<Integer>> leafEdgePairs) {
+        HashMap<Integer, Integer> edgeIndex = new HashMap<>();
+        for (int e = 0; e < sortedEdges.length; e++) {
+            edgeIndex.put(sortedEdges[e], e);
+        }
+
+        List<List<Integer>> uses = new ArrayList<>(sortedEdges.length);
+        for (List<Integer> pairs : leafEdgePairs) {
+            List<Integer> use = new ArrayList<>();
+            for (Integer pair : pairs) {
+                use.add(edgeIndex.get(pair));
+            }
+            uses.add(use);
+        }
+
+        return uses;
+    }
+
+    private List<int[]> groupEdgesBySite(int[] sortedEdges) {
+        List<Integer> blockOfEdges = new ArrayList<>();
+        HashMap<Integer, Integer> blockSize = new HashMap<>();
+        int prevStart = -1;
+        for (int edge: sortedEdges) {
+            int start = edge / (aln.getWidth() + VIRTUAL_NODES);
+            if (start != prevStart) {
+                blockSize.put(start, 0);
+                prevStart = start;
+            }
+            blockSize.put(start, blockSize.get(start) + 1);
+            blockOfEdges.add(blockSize.size() - 1);
+        }
+
+        int[] blockOfEdgesArray = blockOfEdges.stream().mapToInt(Integer::intValue).toArray();
+        int[] blockSizeArray = new int[blockSize.size()];
+        for (Map.Entry<Integer, Integer> entry : blockSize.entrySet()) {
+            blockSizeArray[entry.getKey()] = entry.getValue();
+        }
+
+        List<int[]> result = new ArrayList<>();
+        result.add(blockOfEdgesArray);
+        result.add(blockSizeArray);
+
+        return result;
+    }
+
+    private void fitKernalParams() {
+        List<List<Integer>> leafEdgePairs = getLeafEdgePairs();
+        int[] edges = sortDistinctLeafEdges(leafEdgePairs);
+        List<List<Integer>> edgesUsed = collectEdges(edges, leafEdgePairs);
+        int nEdges = edges.length;
+        List<int[]> groupEdgesBySite = groupEdgesBySite(edges);
+        int[] blockOfEdges = groupEdgesBySite.get(0);
+        int[] blockSize = groupEdgesBySite.get(1);
+        int nBlocks = blockSize.length;
+
+        HashMap<Integer, Integer> depth = new HashMap<>();
+        for (int i = 0; i < tree.getSize(); i++) {
+            depth.put(i, tree.getDepth(i));
+        }
+        System.out.println(depth);
+    }
+
+
+    private HashMap<Integer, ArrayList<Integer>> recordLeafEdges(int seqIdx) {
+
+        ArrayList<Integer> filledColsList = new ArrayList<>();
+        filledColsList.add(0);
+        Integer[] binaryExtant = this.extantBinarySeqs.get(seqIdx);
+        int pos = 1;
+        for (Integer colVal : binaryExtant) {
+            if (colVal == NON_GAP) {
+                filledColsList.add(pos);
+            }
+            pos++;
+        }
+        filledColsList.add(aln.getWidth() + 1);
+
+        int[] filledCols = filledColsList.stream().mapToInt(Integer::intValue).toArray();
+
+        HashMap<Integer, ArrayList<Integer>> edges = new HashMap<>();
+        int a = 0;
+        int b = 1;
+        while (b < filledCols.length) {
+            ArrayList<Integer> end = new ArrayList<>();
+            end.add(filledCols[b]);
+            edges.put(filledCols[a], end);
+            a++;
+            b++;
+        }
+
+        return edges;
     }
 
 
@@ -375,7 +529,6 @@ public class Mip {
 
     }
 
-
     void calcLogDistPenalties() {
         for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
             for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
@@ -465,7 +618,6 @@ public class Mip {
             System.out.println("WARNING: input alignment has columns with only gap characters. ");
         }
 
-        this.nodesForcedToZero = this.findParsimoniousInsertionPoints();
         createAncestralPositionVariables();
         createEdgeVariables();
         addPenaltyConstraints();
@@ -567,6 +719,7 @@ public class Mip {
             }
 
             binarySeqMap.put(tree.getIndex(seq.getName()), binSeqValues);
+
         }
 
         return binarySeqMap;
@@ -591,35 +744,6 @@ public class Mip {
         }
     }
 
-    private void calcNormalisedInverseEvoDists(int[] columnRateCategories, double[] rates,
-                                               double[][] rateAdjustedDists, double[][] treeNeighbourAlphaPen) {
-        double max = Double.NEGATIVE_INFINITY;
-        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-
-            int rateIdx;
-            if (GRASP.RANDOM_RATES) {
-                rateIdx = new Random().nextInt(rates.length);
-            } else {
-                rateIdx = columnRateCategories[colIdx];
-            }
-
-            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
-                // shorter distances get higher penalties
-                    double penalty = Math.min(1 / rateAdjustedDists[rateIdx][bpidx], MAX_PENALTY);
-                    if (penalty > max) {
-                        max = penalty;
-                    }
-                treeNeighbourAlphaPen[colIdx][bpidx] = penalty;
-            }
-        }
-
-        for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
-                for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-                    treeNeighbourAlphaPen[colIdx][bpidx] /= max;
-                    treeNeighbourAlphaPen[colIdx][bpidx] *= DEFAULT_GAP_PENALTY;
-                }
-            }
-    }
 
     private PIPSubstModel createGapSubstModel(double mu, double lambda) {
         PIPSubstModel gapModel;
@@ -667,7 +791,7 @@ public class Mip {
         this.ancestorPositionVars = ancestorSeqVars;
     }
 
-    private HashMap<Integer, Set<Integer>> findParsimoniousInsertionPoints() {
+    private HashMap<Integer, Set<Integer>> findNodesSetToZero() {
 
         HashMap<Integer, Set<Integer>> forcedZero = new HashMap<>();
         Map<String, Integer> alnMap = aln.getMap();
@@ -700,6 +824,30 @@ public class Mip {
         return forcedZero;
     }
 
+    private HashMap<Integer, Integer> findInsertionPoints() {
+        HashMap<Integer, Integer> insertionPoints = new HashMap<>();
+        Map<String, Integer> alnMap = aln.getMap();
+
+        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
+
+            if (this.deadNodes.contains(colIdx)) {
+                insertionPoints.put(colIdx, null);
+                continue;
+            }
+
+            Set<Integer> S = IdxTree.findNonGappedLeaves(tree, aln, colIdx, alnMap);
+            int commonAncestor = IdxTree.findMRCA(tree, S);
+
+            if (commonAncestor == 0) {
+                insertionPoints.put(colIdx, null);
+            } else {
+                insertionPoints.put(colIdx, commonAncestor);
+            }
+        }
+
+        return insertionPoints;
+    }
+
     public static int[] append(int[] arr, int val) {
         int[] out = Arrays.copyOf(arr, arr.length + 1);
         out[arr.length] = val;
@@ -712,6 +860,8 @@ public class Mip {
         int[] startIndices = alnPog.getStarts();
         this.nodesConnectedToPreviousNode.remove(VIRTUAL_START + 1);
         this.nodesConnectedToPreviousNode.remove(virtualEndIdx);
+
+        HashMap<Integer, List<EdgeKey>> bypassMapByNode = computeBypassMap();
 
         for (int ancestorIdx : tree.getAncestors()) {
 
@@ -832,6 +982,27 @@ public class Mip {
         }
     }
 
+    private  HashMap<Integer, List<EdgeKey>> computeBypassMap() {
+        HashMap<Integer, List<EdgeKey>> bypassMapByNode = new HashMap<>();
+        for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
+
+            ArrayList<EdgeKey> bypassingEdges = new ArrayList<>();
+            int[] fwdEdges = null;
+            if (!this.deadNodes.contains(nodeIdx)) {
+                fwdEdges = getForwardEdges(nodeIdx);
+            }
+
+            for (int posTo : fwdEdges) {
+                for (int intermediatePos = nodeIdx + 1; intermediatePos < posTo; intermediatePos++) {
+                    bypassingEdges.add(new EdgeKey(nodeIdx, intermediatePos, 0));
+                }
+            }
+            bypassMapByNode.put(nodeIdx, bypassingEdges);
+        }
+
+        return bypassMapByNode;
+    }
+
     private void addEdgeConstraint(int ancestorIdx, int nodeIdx) {
         int iPrimeIndex = Arrays.stream(getBackwardEdges(nodeIdx)).max().orElseThrow();
         MPVariable aKIPrime = null;
@@ -877,6 +1048,10 @@ public class Mip {
         addConstraintSum(constraint, edgesBypassingIPrime, -1);
     }
 
+    /**
+     * Get the indices of the positions that are connected to the given node index in the forward direction.
+     * @param nodeIdx
+     */
     private int[] getForwardEdges(int nodeIdx) {
 
         int[] forwardEdges;
