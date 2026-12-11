@@ -57,6 +57,7 @@ public class Mip {
     private final HashSet<Integer> gapFreeCols;
     HashMap<Integer, Set<Integer>> nodesForcedToZero;
     HashMap<Integer, Integer> insertionPoints;
+    HashMap<Integer, HashMap<Integer, HashMap<Integer, Double>>> weightedAncestralPogs;
 
     public Mip(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln, String solverName, String substModelName,
                int nThreads, boolean useBranchLengths) {
@@ -80,9 +81,7 @@ public class Mip {
         this.createTreeNeighbourAlphaPen();
         this.nodesForcedToZero = findNodesSetToZero();
         this.insertionPoints = findInsertionPoints();
-        fitKernelParams();
-
-
+        this.weightedAncestralPogs = kernelAncestorPogs();
     }
 
     /**
@@ -233,28 +232,150 @@ public class Mip {
         return result;
     }
 
-    private void fitKernelParams() {
+    private HashMap<Integer,  HashMap<Integer, HashMap<Integer, Double>>> kernelAncestorPogs() {
+
+        // data structures required
         List<List<Integer>> leafEdgePairs = getLeafEdgePairs();
         int[] edges = sortDistinctLeafEdges(leafEdgePairs);
         List<List<Integer>> edgesUsed = collectEdges(edges, leafEdgePairs);
-        int nEdges = edges.length;
         List<int[]> groupEdgesBySite = groupEdgesBySite(edges);
         int[] blockOfEdges = groupEdgesBySite.get(0);
         int[] blockSize = groupEdgesBySite.get(1);
+        int nEdges = edges.length;
+        int[] leafIndices = tree.getLeaves();
+        int nLeaves = leafIndices.length;
+        HashMap<Integer, Integer> leafNumber = new HashMap<>();
+        for (int i = 0; i < nLeaves; i++) {
+            leafNumber.put(leafIndices[i], i);
+        }
+
+        // work out parameters for the kernel function with a grid search over tau and alpha
+        double[] params = fitKernelParams(edges, edgesUsed, blockOfEdges, blockSize, leafIndices, leafNumber);
+        double tau = params[0];
+        double alpha = params[1];
+
+        double decayFactor = Math.exp(-1.0 / tau);
+        HashMap<Integer, double[]> supportFromBelow = supportFromBelow(decayFactor, edgesUsed, leafNumber, nEdges);
+        HashMap<Integer, double[]> supportFromEverywhere = supportFromAllLeaves(supportFromBelow, decayFactor, nEdges);
+
+        HashMap<Integer,  HashMap<Integer, HashMap<Integer, Double>>> result = new HashMap<>();
+        for (int i : tree.getAncestors()) {
+            double[] costs = edgeCosts(supportFromEverywhere.get(i), blockOfEdges, blockSize, alpha);
+            HashMap<Integer, HashMap<Integer, Double>> pog = new HashMap<>();
+            for (int e = 0; e < nEdges; e++) {
+                int start = edges[e] / (aln.getWidth() + VIRTUAL_NODES);
+                int end = edges[e] % (aln.getWidth() + VIRTUAL_NODES);
+                if (!pog.containsKey(start)) {
+                    pog.put(start, new HashMap<>());
+                }
+                pog.get(start).put(end, costs[e]);
+            }
+            result.put(i, pog);
+        }
+        return result;
+    }
+
+    /**
+     * cost[e] = -log p(e), where p is the support of e among the out-edges of its site.
+     * p(e) = (support[e] + alpha / k) / (total support of the site + alpha), with k the number of
+     * out-edges of the site, so alpha is a total pseudo-count shared evenly between them.
+     * @param support
+     * @param blockOfEdges
+     * @param blockSize
+     * @param alpha
+     * @return
+     */
+    private double[] edgeCosts(double[] support,  int[] blockOfEdges, int[] blockSize, double alpha) {
+       int nEdges = support.length;
+       double[] clipped = new double[nEdges];
+       for (int e = 0; e < nEdges; e++) {
+           clipped[e] = Math.max(support[e], 0.0);
+       }
+
+       double[] siteTotal = new double[blockSize.length];
+       for (int e = 0; e < nEdges; e++) {
+           siteTotal[blockOfEdges[e]] += clipped[e];
+       }
+
+       double[] costs = new double[nEdges];
+       for (int e = 0; e < nEdges; e++) {
+              int g = blockOfEdges[e];
+              costs[e] = -Math.log((clipped[e] + alpha / blockSize[g]) / (siteTotal[g] + alpha));
+       }
+
+       return costs;
+    }
+
+    private HashMap<Integer, double[]> supportFromAllLeaves(HashMap<Integer, double[]> supportFromBelow,
+                                                            double decayFactor, int nEdges) {
+
+        int ROOT = 0;
+        HashMap<Integer, double[]> everywhere = new HashMap<>();
+        everywhere.put(ROOT, supportFromBelow.get(ROOT));
+        for (Iterator<Integer> it = tree.getDepthFirstIterator(); it.hasNext(); ) {
+            int i = it.next();
+            if (tree.getParent(i) == -1) {
+                continue; // root
+            }
+            double[] parentTotal = everywhere.get(tree.getParent(i));
+            double[] values = new double[nEdges];
+            for (int e = 0; e < nEdges; e++) {
+                double fromOutside = parentTotal[e] - decayFactor * supportFromBelow.get(i)[e];
+                values[e] = supportFromBelow.get(i)[e] + decayFactor * fromOutside;
+            }
+            everywhere.put(i, values);
+        }
+
+        return everywhere;
+    }
+
+    private HashMap<Integer, double[]> supportFromBelow(double decayFactor,  List<List<Integer>> edgesUsed,
+                                  HashMap<Integer, Integer> leafNumber, int nEdges) {
+
+
+
+
+        HashMap<Integer, double[]> supportFromBelow = new HashMap<>();
+        // iterate through branch point indices backwards for postorder traversal
+        int nNodes = tree.getSize();
+        for (int bpidx = nNodes - 1; bpidx >= 0; bpidx--) {
+            double[] values = new double[nEdges];
+            if (tree.isLeaf(bpidx)) {
+                for (int e : edgesUsed.get(leafNumber.get(bpidx))) {
+                    values[e] = 1.0;
+                }
+            } else {
+                for (int childIdx : tree.getChildren(bpidx)) {
+                    for (int e = 0; e < nEdges; e++) {
+                        values[e] += decayFactor * supportFromBelow.get(childIdx)[e];
+                    }
+                }
+            }
+            supportFromBelow.put(bpidx, values);
+        }
+
+        return supportFromBelow;
+    }
+
+
+    /**
+     * fit kernel parameters tau and alpha by maximum likelihood
+     * @return an array containing {optimalTau, optimalAlpha}
+     */
+    private double[] fitKernelParams(int[] edges, List<List<Integer>> edgesUsed,
+                                     int[] blockOfEdges, int[] blockSize, int[] leafIndices,
+                                     HashMap<Integer, Integer> leafNumber) {
+
+        int nEdges = edges.length;
         int nBlocks = blockSize.length;
         int nLeaves = tree.getNLeaves();
-        int[] leafIndices = tree.getLeaves();
+
 
         HashMap<Integer, Integer> depth = new HashMap<>();
         for (int i = 0; i < tree.getSize(); i++) {
             depth.put(i, tree.getDepth(i));
         }
 
-        HashMap<Integer, Integer> leafNumber = new HashMap<>();
-        for (int i = 0; i < nLeaves; i++) {
-
-            leafNumber.put(leafIndices[i], i);
-        }
 
         double[][] dist = new double[nLeaves][nLeaves];
         for (int ancIdx : tree.getAncestors()) {
@@ -290,13 +411,11 @@ public class Mip {
         }
 
 
-
-        HashMap<Integer, Double> table = new HashMap<>();
-        int bestKey = -1;
         double bestValue = Double.NEGATIVE_INFINITY;
-
         double[] taus = {0.1, 0.15, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12};
         double[] alphas= {0.001, 0.003, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0};
+        double bestTau = -1;
+        double bestAlpha = -1;
         for (double tau : taus) {
             // support[i][e] = how strongly the other leaves vote for edge e, seen from the parent
             // of leaf i. Leaf j votes with weight exp(-d / tau) for every edge it uses, where d is
@@ -331,17 +450,18 @@ public class Mip {
                         logLikelihood += Math.log(p);
                     }
                 }
-                table.put((int) (tau * 10000 + alpha * 100), logLikelihood);
+
                 if (logLikelihood > bestValue) {
                     bestValue = logLikelihood;
-                    bestKey = (int) (tau * 10000 + alpha * 100);
+                    bestTau = tau;
+                    bestAlpha = alpha;
                 }
             }
-
-            System.out.println("tau = " + tau + ", best alpha = " + (bestKey % 100) / 100.0 + ", log-likelihood = " + bestValue);
         }
-
-
+        if (GRASP.VERBOSE) {
+            System.out.println("tau = " + bestTau + ", alpha = " + bestAlpha + ", log-likelihood = " + bestValue);
+        }
+        return new double[]{bestTau, bestAlpha};
 
     }
 
