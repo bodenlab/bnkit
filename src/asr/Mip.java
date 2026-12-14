@@ -32,6 +32,8 @@ public class Mip {
     private static final int VIRTUAL_START = -1;
     private static final int DEFAULT_GAP_PENALTY = 2;
     private static final int VIRTUAL_NODES = 2;
+    private static final double RATIO = 0.2;
+    private static final double BETA = 1.0;
 
     private final HashMap<Integer, Integer[]> extantBinarySeqs;
     private final POAGraph alnPog;
@@ -78,10 +80,11 @@ public class Mip {
         this.deadNodes = this.identifyGapOnlyColumns();
         this.gapFreeCols = this.identifyGapFreeColumns();
         this.identifyNodesToSkip();
-        this.createTreeNeighbourAlphaPen();
         this.nodesForcedToZero = findNodesSetToZero();
         this.insertionPoints = findInsertionPoints();
         this.weightedAncestralPogs = kernelAncestorPogs();
+        this.createTreeNeighbourAlphaPen();
+
     }
 
     /**
@@ -974,29 +977,9 @@ public class Mip {
      */
     private void createAncestralPositionVariables() {
 
-
-
         HashMap<Integer, MPVariable[]> ancestorSeqVars = new HashMap<>();
         for (int ancestorIdx : tree.getAncestors()) {
             MPVariable[] seqVars = new MPVariable[nPos];
-            for (int j = 0; j < nPos; j++) {
-                if (this.nodesToSkip.contains(j)) {
-                    seqVars[j] = seqVars[j - 1];
-                } else {
-                    seqVars[j] = solver.makeBoolVar("");
-                }
-            }
-
-            for (int j = 0; j < nPos; j++) {
-                // any node where all extant sequences have a gap must also be a gap in the ancestor
-                if (this.deadNodes.contains(j)) {
-                    seqVars[j].setUb(0);
-                }
-
-                if (!this.nodesToSkip.contains(j) && this.nodesForcedToZero.containsKey(j) && this.nodesForcedToZero.get(j).contains(ancestorIdx)) {
-                    seqVars[j].setUb(0);
-                }
-            }
             ancestorSeqVars.put(ancestorIdx, seqVars);
         }
 
@@ -1007,6 +990,10 @@ public class Mip {
 
         HashMap<Integer, Set<Integer>> forcedZero = new HashMap<>();
         Map<String, Integer> alnMap = aln.getMap();
+        Set<Integer> allAncestors = new HashSet<>();
+        for (int ancestorIdx : tree.getAncestors()) {
+            allAncestors.add(ancestorIdx);
+        }
 
         for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
 
@@ -1021,10 +1008,7 @@ public class Mip {
             if (commonAncestor == 0) {
                 forcedZero.put(colIdx, new HashSet<>());
             } else {
-                Set<Integer> allAncestors = new HashSet<>();
-                for (int ancestorIdx : tree.getAncestors()) {
-                    allAncestors.add(ancestorIdx);
-                }
+
 
                 Set<Integer> subtreeNodes = tree.getSubtreeIndices(commonAncestor);
                 HashSet<Integer> nodesOutSideSubtree = new HashSet<>(allAncestors);
@@ -1068,131 +1052,128 @@ public class Mip {
 
     private void createEdgeVariables() {
 
-
-        int[] startIndices = alnPog.getStarts();
-        this.nodesConnectedToPreviousNode.remove(VIRTUAL_START + 1);
-        this.nodesConnectedToPreviousNode.remove(virtualEndIdx);
-
         HashMap<Integer, List<EdgeKey>> bypassMapByNode = computeBypassMap();
 
         for (int ancestorIdx : tree.getAncestors()) {
 
-            // VIRTUAL STARTS TO REAL STARTS //
-            List<MPVariable> all_edges_from_start = new LinkedList<>();
-            MPConstraint startConstraint = solver.makeConstraint(1, 1);
-            for (int edgeEnd : startIndices) {
-                // Variable for each edge from virtual start to a "real" start node
-                MPVariable edge = solver.makeBoolVar("");
-                all_edges_from_start.add(edge);
-                EdgeKey edgeKey = new EdgeKey(VIRTUAL_START, edgeEnd, ancestorIdx);
-                edges.put(edgeKey, edge);
+            // only the array is allocated here; each variable is created once, below
+            MPVariable[] seqVars = new MPVariable[alnPog.maxsize()];
+            this.ancestorPositionVars.put(ancestorIdx, seqVars);
+            // initialize the variables for each node in the alignment POG
+            for (int nodeIdx = 0; nodeIdx < seqVars.length; nodeIdx++) {
+
+                // skipped sites share the variable of the previous site
+                if (this.nodesToSkip.contains(nodeIdx)) {
+                    seqVars[nodeIdx] = seqVars[nodeIdx - 1];
+                    continue;
+                }
+
+                // sites with a fixed value: dead sites and forced-absent sites are 0,
+                if (this.deadNodes.contains(nodeIdx)) {
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setUb(0);
+                    continue;
+                }
+
+                Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
+                if (forced != null && forced.contains(ancestorIdx)) {
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setUb(0);
+                    continue;
+                }
+
+                List<EdgeKey> bypassing = bypassMapByNode.get(nodeIdx);
+
+                // no edge bypasses this site: it is always present
+                if (bypassing.isEmpty()) {
+                    seqVars[nodeIdx] = solver.makeBoolVar( "");
+                    seqVars[nodeIdx].setLb(1);
+                    continue;
+                }
+
+                // otherwise the site is present exactly when no bypassing edge is used:
+                // site + sum(bypassing edges) = 1
+                seqVars[nodeIdx] = solver.makeBoolVar("");
+                MPConstraint constraint = solver.makeConstraint(1, 1);
+                constraint.setCoefficient(seqVars[nodeIdx], 1);
+                for (EdgeKey key : bypassing) {
+                    EdgeKey edgeKeyTo = new EdgeKey(key.from, key.to, ancestorIdx);
+                    if (!this.edges.containsKey(edgeKeyTo)) {
+                        this.edges.put(edgeKeyTo, solver.makeBoolVar(""));
+                    }
+                    constraint.setCoefficient(this.edges.get(edgeKeyTo), 1);
+                }
             }
-            addConstraintSum(startConstraint, all_edges_from_start, 1);
+        }
 
+        for (int ancestorIdx : tree.getAncestors()) {
+            for (int childIdx : tree.getChildren(ancestorIdx)) {
+                for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
 
-            for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
-                // first go through and find nodes where we actually need edge variables
-                if (!this.nodesToSkip.contains(nodeIdx + 1)) { // next node is not skipped
-                    if (!this.nodesConnectedToPreviousNode.contains(nodeIdx + 1)) { // current node not connected to adjacent node
+                    Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);   // keyed by site
+                    if (forced != null && forced.contains(ancestorIdx)) {
+                        continue;   // insertion branch: nothing is required of the parent
+                    }
 
-                        int[] fwdEdges = null;
-                        if (!this.deadNodes.contains(nodeIdx)) {
-                            fwdEdges = getForwardEdges(nodeIdx);
+                    MPVariable parent = this.ancestorPositionVars.get(ancestorIdx)[nodeIdx];
+
+                    if (tree.isLeaf(childIdx)) {
+                        if (this.extantBinarySeqs.get(childIdx)[nodeIdx] == NON_GAP) {   // check index base
+                            parent.setLb(1);   // a carrier needs a residue above it
                         }
+                        continue;
+                    }
 
-                        if (fwdEdges != null) {
-                            if (fwdEdges.length == 1) {
-                                for (int posTo : fwdEdges) {
-                                    // node has one outgoing edge, outgoing edge is implicit on this node being activated
-                                    EdgeKey edgeKey = new EdgeKey(nodeIdx, posTo, ancestorIdx);
-                                    this.edges.put(edgeKey, this.ancestorPositionVars.get(ancestorIdx)[nodeIdx]);
-                                }
-                            } else {
-                                for (int posTo : fwdEdges) {
-                                    EdgeKey edgeKey = new EdgeKey(nodeIdx, posTo, ancestorIdx);
-                                    MPVariable edge;
-                                    if (getBackwardEdges(posTo).length == 1) {
-                                        edge = this.ancestorPositionVars.get(ancestorIdx)[posTo];
-                                    } else {
-                                        edge = solver.makeBoolVar("");
-                                    }
-                                    this.edges.put(edgeKey, edge);
-                                }
+                    if (forced != null && forced.contains(childIdx)) {
+                        continue;   // child is forced absent: trivially satisfied
+                    }
 
-                                addEdgeConstraint(ancestorIdx, nodeIdx);
-                            }
-                        }
-                    } else { // connected to the adjacent node
-                        List<MPVariable> all_edges_from_pos = new ArrayList<>();
-                        List<MPVariable> all_edges_to_pos1 = new LinkedList<>();
+                    MPVariable child = this.ancestorPositionVars.get(childIdx)[nodeIdx];
+                    MPConstraint constraint = solver.makeConstraint(-Double.POSITIVE_INFINITY, 0);
+                    constraint.setCoefficient(child, 1);      // child <= parent
+                    constraint.setCoefficient(parent, -1);
+                }
+            }
+        }
 
-                        int[] fwdEdges = null;
-                        if (!this.deadNodes.contains(nodeIdx)) {
-                            fwdEdges = getForwardEdges(nodeIdx);
-                        }
+        for (int ancestorIdx : tree.getAncestors()) {
 
-                        if (fwdEdges != null) {
-                            for (int posTo : fwdEdges) {
-                                if (posTo == (nodeIdx + 1)) {
-                                    continue;
-                                }
-                                MPVariable edge;
-                                if (getBackwardEdges(posTo).length == 1) {
-                                    edge = this.ancestorPositionVars.get(ancestorIdx)[posTo];
-                                } else {
-                                    EdgeKey edgeKey = new EdgeKey(nodeIdx, posTo, ancestorIdx);
-                                    edge = solver.makeBoolVar("");
-                                    this.edges.put(edgeKey, edge);
-                                }
-                                all_edges_from_pos.add(edge);
-                            }
-                        }
+            HashMap<Integer, HashMap<Integer, Double>> ancestralPog = new HashMap<>();
+            HashMap<Integer, HashMap<Integer, Double>> weightedAncestralPog = this.weightedAncestralPogs.get(ancestorIdx);
+            for (int key : weightedAncestralPog.keySet()) {
+                ancestralPog.put(key, weightedAncestralPog.get(key));
+            }
 
-                        int[] bkwdEdges = null;
-                        if (!this.deadNodes.contains(nodeIdx + 1)) {
-                            bkwdEdges = getBackwardEdges(nodeIdx + 1);
-                        }
-
-                        if (bkwdEdges != null) {
-                            for (int posFrom : bkwdEdges) {
-                                if (posFrom == nodeIdx) {
-                                    continue;
-                                }
-                                MPVariable edge = this.edges.get(new EdgeKey(posFrom, nodeIdx + 1, ancestorIdx));
-                                all_edges_to_pos1.add(edge);
-                            }
-                        }
-
-                        MPConstraint constraint = solver.makeConstraint(0, 0);
-                        MPVariable nodePlusOne = this.ancestorPositionVars.get(ancestorIdx)[nodeIdx + 1];
-                        constraint.setCoefficient(nodePlusOne, constraint.getCoefficient(nodePlusOne) + 1);
-
-                        MPVariable node = this.ancestorPositionVars.get(ancestorIdx)[nodeIdx];
-                        constraint.setCoefficient(node, constraint.getCoefficient(node) + -1);
-                        addConstraintSum(constraint, all_edges_from_pos, 1);
-                        addConstraintSum(constraint, all_edges_to_pos1, -1);
+            MPVariable[] seq = this.ancestorPositionVars.get(ancestorIdx);
+            for (Map.Entry<Integer, HashMap<Integer, Double>> e : ancestralPog.entrySet()) {
+                int from = e.getKey();
+                HashMap<Integer, Double> values = e.getValue();
+                double min = Double.POSITIVE_INFINITY;
+                for (Map.Entry<Integer, Double> f : values.entrySet()) {
+                    double weight = f.getValue();
+                    if (weight < min) {
+                        min = weight;
                     }
                 }
 
-                if (!this.deadNodes.contains(nodeIdx) && !this.nodesToSkip.contains(nodeIdx)
-                        && !this.nodesConnectedToPreviousNode.contains(nodeIdx)) {
-                    if (getBackwardEdges(nodeIdx).length > 1 ||
-                            getForwardEdges(Arrays.stream(getBackwardEdges(nodeIdx)).min().orElseThrow()).length == 1) {
-                        addEdgeConstraint(ancestorIdx, nodeIdx);
+                for (Map.Entry<Integer, Double> f : values.entrySet()) {
+                    double weight = f.getValue();
+                    double cost = weight - min;
+                    if (cost == 0) {
+                        continue;
                     }
+
+
                 }
+
+
             }
 
-            List<MPVariable> all_edges_to_end = new LinkedList<>();
-            MPConstraint endConstraint = solver.makeConstraint(1, 1);
-            for (int edgeStart : alnPog.getEnds()) {
-                EdgeKey edgeKey = new EdgeKey(edgeStart, virtualEndIdx, ancestorIdx);
-                MPVariable edge = edges.get(edgeKey);
-                all_edges_to_end.add(edge);
-            }
-            addConstraintSum(endConstraint, all_edges_to_end, 1);
+
         }
     }
+
+
 
     private  HashMap<Integer, List<EdgeKey>> computeBypassMap() {
         HashMap<Integer, List<EdgeKey>> bypassMapByNode = new HashMap<>();
