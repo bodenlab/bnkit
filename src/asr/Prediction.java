@@ -1710,10 +1710,6 @@ public class Prediction {
 
         Mip mipSolver = new Mip(pogTree, aln, solver, substModelName, nThreads, useDistances);
 
-        if (GRASP.VERBOSE) {
-            System.out.println("Constructing MIP indel model using " + solver + "...");
-        }
-
         //bpidx to array of position indices
         HashMap<Integer, Integer[]> ancestorPositionVars =  mipSolver.runMPSolverIndelInference();
 

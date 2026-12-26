@@ -30,10 +30,12 @@ public class Mip {
     private static final int GAP = 0;
     private static final int NON_GAP = 1;
     private static final int VIRTUAL_START = -1;
-    private static final int DEFAULT_GAP_PENALTY = 2;
     private static final int VIRTUAL_NODES = 2;
     private static final double RATIO = 0.2;
     private static final double BETA = 1.0;
+    private static final int MIN_LEAVES_FOR_KERNEL_FIT = 4;
+    private static final double DEFAULT_KERNEL_TAU = 1.0;
+    private static final double DEFAULT_KERNEL_ALPHA = 0.05;
 
     private final HashMap<Integer, Integer[]> extantBinarySeqs;
     private final POAGraph alnPog;
@@ -60,6 +62,11 @@ public class Mip {
     HashMap<Integer, Set<Integer>> nodesForcedToZero;
     HashMap<Integer, Integer> insertionPoints;
     HashMap<Integer, HashMap<Integer, HashMap<Integer, Double>>> weightedAncestralPogs;
+    private HashMap<Integer, Double> objD = new HashMap<>();   // Weight * RATIO * diff
+    private HashMap<Integer, Double> objP = new HashMap<>();   // gap-opening penalty * pen
+    private HashMap<Integer, Double> objE = new HashMap<>();   // BETA * edge cost * edge
+    private HashMap<Integer, int[]> siteConst = new HashMap<>();
+
 
     public Mip(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln, String solverName, String substModelName,
                int nThreads, boolean useBranchLengths) {
@@ -69,6 +76,10 @@ public class Mip {
         this.extantBinarySeqs = createBinarySeqMap(aln, tree);
         this.alnPog = new POAGraph(aln);
         this.nPos =  aln.getWidth();
+        this.objD = new HashMap<>();
+        this.objP = new HashMap<>();
+        this.objE = new HashMap<>();
+        this.siteConst = new HashMap<>();
         this.aln = aln;
         this.nThreads = nThreads;
         this.solverName = solverName;
@@ -84,7 +95,36 @@ public class Mip {
         this.insertionPoints = findInsertionPoints();
         this.weightedAncestralPogs = kernelAncestorPogs();
         this.createTreeNeighbourAlphaPen();
+    }
 
+    /** objective += coef * v, remembering which component the term belongs to. */
+    private void addTerm(HashMap<Integer, Double> component, MPVariable v, double coef) {
+        if (v == null || coef == 0) return;
+        component.merge(v.index(), coef, Double::sum);
+        objective.setCoefficient(v, objective.getCoefficient(v) + coef);   // setCoefficient replaces, so accumulate
+    }
+
+    /** lb <= sum(coefs[i] * vars[i]) <= ub. Repeated variables are accumulated. */
+    private MPConstraint addRow(double lb, double ub, MPVariable[] vars, double[] coefs) {
+        MPConstraint r = solver.makeConstraint(lb, ub);
+        for (int i = 0; i < vars.length; i++) {
+            r.setCoefficient(vars[i], r.getCoefficient(vars[i]) + coefs[i]);
+        }
+        return r;
+    }
+
+    private void printObjectiveComponents() {
+        double d = componentValue(objD), p = componentValue(objP), e = componentValue(objE);
+        System.out.printf("Objective components: diff=%.6f  gapOpen=%.6f  edge=%.6f solver: %.6f%n",
+                d, p, e, objective.value());
+    }
+
+    private double componentValue(HashMap<Integer, Double> component) {
+        double s = 0;
+        for (Map.Entry<Integer, Double> e : component.entrySet()) {
+            s += e.getValue() * solver.variable(e.getKey()).solutionValue();
+        }
+        return s;
     }
 
     /**
@@ -121,36 +161,30 @@ public class Mip {
     }
 
     private void identifyNodesToSkip() {
-        int previousNode = 0;
         for (int nodeIdx = 0; nodeIdx < nPos - 1; nodeIdx++) {
+            if (this.deadNodes.contains(nodeIdx)) continue;
 
-            if (this.deadNodes.contains(nodeIdx)) {
-                previousNode += 1;
-                continue;
-            }
-
-            if ((getForwardEdges(nodeIdx).length == 1)
-                    && Arrays.stream(getForwardEdges(nodeIdx)).min().orElseThrow() == (nodeIdx + 1)
-                    && getBackwardEdges(nodeIdx + 1).length == 1) {
-
+            int[] fwd = getForwardEdges(nodeIdx);
+            if (fwd.length == 1 && fwd[0] == nodeIdx + 1 && getBackwardEdges(nodeIdx + 1).length == 1) {
                 this.nodesToSkip.add(nodeIdx + 1);
-                this.nodeWeights[previousNode] += 1;
             } else {
-                previousNode = nodeIdx + 1;
-                boolean nodeFound = false;
-                for (int forwardEdge : getForwardEdges(nodeIdx)) {
-                    if (nodeIdx + 1 == forwardEdge) {
-                        nodeFound = true;
+                for (int f : fwd) {
+                    if (f == nodeIdx + 1) {
+                        this.nodesConnectedToPreviousNode.add(nodeIdx + 1);
                         break;
                     }
-                }
-                if (nodeFound)  {
-                    this.nodesConnectedToPreviousNode.add(nodeIdx + 1);
                 }
             }
         }
 
-        //System.out.println("Skipping " + nodesToSkip.toArray().length + " " + nodesConnectedToPreviousNode.toArray().length);
+        // weight of a block head = block size
+        Arrays.fill(this.nodeWeights, 1);
+        int head = -1;
+        for (int p = 0; p < nPos; p++) {
+            if (this.deadNodes.contains(p)) { head = -1; continue; }
+            if (this.nodesToSkip.contains(p)) this.nodeWeights[head] += 1;
+            else head = p;
+        }
     }
 
     private int[] sortDistinctLeafEdges(List<List<Integer>> leafEdgePairs) {
@@ -162,17 +196,13 @@ public class Mip {
         return distinct.stream().sorted().mapToInt(Integer::intValue).toArray();
     }
 
-    /**
-     * list of (a, b) pairs, sorted by a then b, so the out-edges of one site are
-     *                next to each other
-     * @return
-     */
-    private List<List<Integer>> getLeafEdgePairs() {
-        List<List<Integer>> leafEdgePairs = new LinkedList<>();
-        for (String i : tree.getNames()) {
-            int seqIndex = tree.getIndex(i);
-            List<Integer> pairs = new LinkedList<>();
-            HashMap<Integer, ArrayList<Integer>> outEdges = recordLeafEdges(seqIndex);
+
+    /** leafEdgePairs.get(i) = encoded (start, end) edges of the leaf tree node leafIndices[i]. */
+    private List<List<Integer>> getLeafEdgePairs(int[] leafIndices) {
+        List<List<Integer>> leafEdgePairs = new ArrayList<>(leafIndices.length);
+        for (int leafIdx : leafIndices) {                      // same order as leafNumber
+            List<Integer> pairs = new ArrayList<>();
+            HashMap<Integer, ArrayList<Integer>> outEdges = recordLeafEdges(leafIdx);
             for (Integer start : outEdges.keySet()) {
                 for (Integer end : outEdges.get(start)) {
                     pairs.add(start * (aln.getWidth() + VIRTUAL_NODES) + end);
@@ -180,7 +210,6 @@ public class Mip {
             }
             leafEdgePairs.add(pairs);
         }
-
         return leafEdgePairs;
     }
 
@@ -209,53 +238,59 @@ public class Mip {
     }
 
     private List<int[]> groupEdgesBySite(int[] sortedEdges) {
-        List<Integer> blockOfEdges = new ArrayList<>();
-        HashMap<Integer, Integer> blockSize = new HashMap<>();
-        int prevStart = -1;
-        for (int edge: sortedEdges) {
-            int start = edge / (aln.getWidth() + VIRTUAL_NODES);
+        List<Integer> sizes = new ArrayList<>();          // sizes.get(b) = number of out-edges of block b
+        List<Integer> blockOfEdges = new ArrayList<>();   // block number of each edge
+        int prevStart = Integer.MIN_VALUE;
+        for (int edge : sortedEdges) {
+            int start = edge / (aln.getWidth() + VIRTUAL_NODES) - 1;
             if (start != prevStart) {
-                blockSize.put(start, 0);
+                sizes.add(0);
                 prevStart = start;
             }
-            blockSize.put(start, blockSize.get(start) + 1);
-            blockOfEdges.add(blockSize.size() - 1);
-        }
-
-        int[] blockOfEdgesArray = blockOfEdges.stream().mapToInt(Integer::intValue).toArray();
-        int[] blockSizeArray = new int[blockSize.size()];
-        for (Map.Entry<Integer, Integer> entry : blockSize.entrySet()) {
-            blockSizeArray[entry.getKey()] = entry.getValue();
+            sizes.set(sizes.size() - 1, sizes.get(sizes.size() - 1) + 1);
+            blockOfEdges.add(sizes.size() - 1);
         }
 
         List<int[]> result = new ArrayList<>();
-        result.add(blockOfEdgesArray);
-        result.add(blockSizeArray);
-
+        result.add(blockOfEdges.stream().mapToInt(Integer::intValue).toArray());
+        result.add(sizes.stream().mapToInt(Integer::intValue).toArray());
         return result;
     }
+
+
 
     private HashMap<Integer,  HashMap<Integer, HashMap<Integer, Double>>> kernelAncestorPogs() {
 
         // data structures required
-        List<List<Integer>> leafEdgePairs = getLeafEdgePairs();
-        int[] edges = sortDistinctLeafEdges(leafEdgePairs);
-        List<List<Integer>> edgesUsed = collectEdges(edges, leafEdgePairs);
-        List<int[]> groupEdgesBySite = groupEdgesBySite(edges);
-        int[] blockOfEdges = groupEdgesBySite.get(0);
-        int[] blockSize = groupEdgesBySite.get(1);
-        int nEdges = edges.length;
         int[] leafIndices = tree.getLeaves();
         int nLeaves = leafIndices.length;
         HashMap<Integer, Integer> leafNumber = new HashMap<>();
         for (int i = 0; i < nLeaves; i++) {
             leafNumber.put(leafIndices[i], i);
         }
+        List<List<Integer>> leafEdgePairs = getLeafEdgePairs(leafIndices);
+        int[] edges = sortDistinctLeafEdges(leafEdgePairs);
+        List<List<Integer>> edgesUsed = collectEdges(edges, leafEdgePairs);
+        List<int[]> groupEdgesBySite = groupEdgesBySite(edges);
+        int[] blockOfEdges = groupEdgesBySite.get(0);
+        int[] blockSize = groupEdgesBySite.get(1);
+        int nEdges = edges.length;
 
-        // work out parameters for the kernel function with a grid search over tau and alpha
-        double[] params = fitKernelParams(edges, edgesUsed, blockOfEdges, blockSize, leafIndices, leafNumber);
-        double tau = params[0];
-        double alpha = params[1];
+        // work out parameters for the kernel function with a grid search over tau and alpha;
+        // too few leaves to fit anything, so fall back to fixed defaults
+        double tau;
+        double alpha;
+        if (nLeaves < MIN_LEAVES_FOR_KERNEL_FIT) {
+            tau = DEFAULT_KERNEL_TAU;
+            alpha = DEFAULT_KERNEL_ALPHA;
+        } else {
+            double[] params = fitKernelParams(edges, edgesUsed, blockOfEdges, blockSize, leafIndices, leafNumber);
+            tau = params[0];
+            alpha = params[1];
+        }
+        if (GRASP.VERBOSE) {
+            System.out.println("Kernel parameters: tau=" + tau + ", alpha=" + alpha + "\n");
+        }
 
         double decayFactor = Math.exp(-1.0 / tau);
         HashMap<Integer, double[]> supportFromBelow = supportFromBelow(decayFactor, edgesUsed, leafNumber, nEdges);
@@ -266,8 +301,8 @@ public class Mip {
             double[] costs = edgeCosts(supportFromEverywhere.get(i), blockOfEdges, blockSize, alpha);
             HashMap<Integer, HashMap<Integer, Double>> pog = new HashMap<>();
             for (int e = 0; e < nEdges; e++) {
-                int start = edges[e] / (aln.getWidth() + VIRTUAL_NODES);
-                int end = edges[e] % (aln.getWidth() + VIRTUAL_NODES);
+                int start = edges[e] / (aln.getWidth() + VIRTUAL_NODES) - 1;
+                int end = edges[e] % (aln.getWidth() + VIRTUAL_NODES) - 1;
                 if (!pog.containsKey(start)) {
                     pog.put(start, new HashMap<>());
                 }
@@ -461,9 +496,9 @@ public class Mip {
                 }
             }
         }
-        if (GRASP.VERBOSE) {
-            System.out.println("tau = " + bestTau + ", alpha = " + bestAlpha + ", log-likelihood = " + bestValue);
-        }
+//        if (GRASP.VERBOSE) {
+//            System.out.println("tau = " + bestTau + ", alpha = " + bestAlpha + ", log-likelihood = " + bestValue);
+//        }
         return new double[]{bestTau, bestAlpha};
 
     }
@@ -499,307 +534,68 @@ public class Mip {
         return edges;
     }
 
-
     /**
-     * Each column in the alignment is first assigned to a particular indel rate category. Then, the branch
-     * distances are adjusted for each column based on the assigned rate category. Gap opening penalties are
-     * just log(1 + 1/adjustedDistance) for each branch in the tree.
-     * The adjusted distances are stored in a matrix where the rows are alignment columns and
-     * the columns are the gap opening penalties for each node in the tree.
+     * Create a matrix of gap opening penalties for each column in the alignment and each node in the tree.
      */
     private void createTreeNeighbourAlphaPen() {
-
         this.treeNeighbourAlphaPen = new double[this.aln.getWidth()][this.tree.getSize()];
+        calcLogDistPenalties();
 
-        if (useBranchLengths) {
-            if (GRASP.SEQ_RATES) {
-                calcSeqRates();
-            } else if (GRASP.COL_RATES) {
-                calcColRates();
-            } else {
-                calcLogDistPenalties();
-            }
 
-        } else {
-            for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-                Arrays.fill(treeNeighbourAlphaPen[colIdx], DEFAULT_GAP_PENALTY);
-            }
-        }
+//        if (useBranchLengths) {
+//            if (GRASP.SEQ_RATES) {
+//                calcSeqRates();
+//            } else if (GRASP.COL_RATES) {
+//                calcColRates();
+//            } else {
+//                calcLogDistPenalties();
+//            }
+//        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
+//            Arrays.fill(treeNeighbourAlphaPen[colIdx], DEFAULT_GAP_PENALTY);
+//        }
     }
 
-    /**
-     * Create a latent states belonging to a Gaussian mixture model for the number of null starts in each
-     * sequence. This is used to estimate the indel rate for each sequence and assign a penalty
-     * to each sequence based on the number of gap openings.
-     */
-    void calcSeqRates() {
-        Object[] entryObjects = new Object[aln.getHeight()];
-        String[] entryStrings = new String[aln.getHeight()];
-        Set<Object> entrySet = new HashSet<>();
-        Double[] entryValues = new Double[aln.getHeight()];
-        EnumSeq[] seqs = aln.getArray();
-        for (int i = 0; i < aln.getHeight(); i++) {
-            int bpidx = tree.getIndex(seqs[i].getName());
-            if (bpidx < 0) {
-                System.err.println("no node found with name : " + seqs[i].getName());
-            } else {
-                entryStrings[i] = seqs[i].getName();
-                entryObjects[i] = entryStrings[i];
-                entrySet.add(tree.getLabel(bpidx));
-                // train on the number of gap openings
-                entryValues[i] = (double) seqs[i].getNNullStarts();
-            }
-        }
-        int numLatentStates = 3;
-        Object[] stateLabels = new Object[numLatentStates];
-        for (int i = 0; i < stateLabels.length; i++) {
-            stateLabels[i] = (char) ('A' + i);
-        }
-        SubstModel model = new JC(1.0, stateLabels);
-        TreeInstance ti = tree.getInstance(entryObjects, entryValues);
-
-        PhyloBN pbn = PhyloBN.withGDTs(tree, model, 1, false, 42);
-        GDT gdt = pbn.getMasterGDT();
-        gdt.setTieVariances(GDT.VARIANCE_TIED_POOLED);
-        gdt.randomize(entryValues, 42);
-
-        pbn.trainEM(entryStrings, new Object[][]{entryValues}, 42);
-        System.out.println("Learned parameters specified as:");
-        System.out.println(pbn.getMasterJSON().toString());
-
-        List<Map.Entry<Object, GaussianDistrib>> stateDists = new ArrayList<>();
-        for (Object state : stateLabels) {
-            Object[] cond = new Object[]{state};
-            GaussianDistrib dist = (GaussianDistrib) gdt.getDistrib(cond);
-            stateDists.add(Map.entry(state, dist));
-        }
-
-        stateDists.sort((a, b) -> Double.compare(b.getValue().getMean(), a.getValue().getMean()));
-        Map<Object, Double> penaltyMap = new LinkedHashMap<>();
-        for (int i = 0; i < stateDists.size(); i++) {
-            double penalty = (1 + i);
-            penaltyMap.put(stateDists.get(i).getKey(), penalty);
-        }
-
-        MaxLhoodJoint mlj = new MaxLhoodJoint(pbn);
-        mlj.decorate(ti);
-        Object[][] save = new Object[tree.getSize()][entryObjects.length];
-        int bpcnt = 0;
-        for (int bpidx : tree) {
-            Object d = mlj.getDecoration(bpidx);
-            if (!entrySet.contains(tree.getLabel(bpidx))) {
-                if (d != null) {
-                    save[bpcnt][0] = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
-                    save[bpcnt][1] = d;
-                    bpcnt += 1;
-                }
-            } else {
-                double bestLogProb = Double.NEGATIVE_INFINITY;
-                int bestIndex = -1;
-                for (int i = 0; i < stateDists.size(); i++) {
-                    GaussianDistrib stateDist = stateDists.get(i).getValue();
-                    double logProb = Math.log(stateDist.get(d));
-                    if (logProb > bestLogProb) {
-                        bestIndex = i;
-                        bestLogProb = logProb;
-                    }
-                }
-                Object bestState = stateDists.get(bestIndex).getKey();
-                save[bpcnt][0] = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
-                save[bpcnt][1] = bestState;
-                bpcnt += 1;
-            }
-        }
-
-        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
-                if (tree.getParent(bpidx) == -1) {
-                    continue; // ignore root
-                }
-
-                double penalty = Math.log(1.0 + 1.0 / tree.getDistance(bpidx));
-                Object seqGapState = save[bpidx][1];
-                double gapOpeningPenalty = penaltyMap.get(seqGapState);
-                treeNeighbourAlphaPen[colIdx][bpidx] = penalty * gapOpeningPenalty;
-                String label = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
-
-            }
-        }
-    }
-
-    void calcColRates() {
-        System.out.println("Inferring positions");
-        Prediction bepIndels = Prediction.PredictByParsimony(pogTree); // Prediction.PredictByBidirEdgeParsimony(pogTree);
-        bepIndels.getJoint(GRASP.MODEL, GRASP.RATES);
-
-        System.out.println("Retrieving POGS");
-        Map<Object, POGraph> pogs = bepIndels.getAncestors(GRASP.Inference.JOINT);
-        String[] ancnames = new String[pogs.size()];
-        Object[][] ancSeqsGappy = new Object[pogs.size()][];
-        Object[][] ancSeqsNoGap = new Object[pogs.size()][];
-        System.out.println("Extracting column rates");
-        GRASP.extractAncestralSequences(ancSeqsGappy, ancSeqsNoGap, pogs, bepIndels, ancnames);
-        Double[] columnRates = new Double[aln.getWidth()];
-        double[] rateSampleCollection = TrAVIS.calculateColumnIndelRates(bepIndels.getTree(), aln, ancSeqsGappy, columnRates);
-        double[] rates;
-        double[] ratePriors;
-        RateModel zig;
-
-        if (rateSampleCollection.length > 0) {
-            System.out.println("Fitting zero-inflated gamma mixture model to column indel rate samples...");
-//                    zig = RateModel.bestfit(Arrays.stream(rateSampleCollection).toArray(), 42);
-            ZeroInflatedGamma gd = ZeroInflatedGamma.fitMLE(Arrays.stream(rateSampleCollection).toArray(),42);
-            ZeroInflatedGamma gd1 = new ZeroInflatedGamma(gd.getZIP(), gd.getShape(), 1.0/gd.getShape(), 42);
-//                    double[] test = zig.getMeanGammaRates(GRASP.NUM_GAMMA_CATEGORIES);
-//                    System.out.println(Arrays.toString(test));
-            System.out.println(gd1.getTrAVIS());
-//                    System.out.println(gd1.getTrAVIS());
-            rates = gd1.getMeanGammaRates(GRASP.NUM_GAMMA_CATEGORIES);
-            System.out.println(Arrays.toString(rates));
-
-        } else {
-            rates = new double[GRASP.NUM_GAMMA_CATEGORIES];
-            Arrays.fill(rates, 1.0);
-        }
-
-        ratePriors = new double[GRASP.NUM_GAMMA_CATEGORIES];
-        Arrays.fill(ratePriors, Math.log(1.0 / GRASP.NUM_GAMMA_CATEGORIES));
-
-        double[][] rateAdjustedDists = new double[rates.length][tree.getSize()];
-        int[] columnRateCategories = null;
-
-        if (GRASP.RANDOM_RATES) {
-            System.out.println("Random indel rates selected - assigning random rates to each column...");
-        } else if (GRASP.SIMPLE_RATES) {
-            double[] gapOccupancy = new double[aln.getWidth()];
-            for (int i = 0; i < aln.getWidth(); i++) {
-                gapOccupancy[i] = 1 - (aln.getOccupancy(i) / (double) aln.getHeight());
-            }
-
-            int numSections = rates.length;
-            Binner splitter = new Binner.QuantileBinner(numSections, false);
-            splitter.fit(gapOccupancy, true);
-            System.out.println(Arrays.toString(splitter.getBinEdges()));
-            columnRateCategories = new int[aln.getWidth()];
-            for (int i = 0; i < aln.getWidth(); ++i) {
-                double occupancy = gapOccupancy[i];
-                int rateCategory = splitter.transform(occupancy);
-                columnRateCategories[i] = rateCategory;
-            }
-
-        } else {
-            if (GRASP.VERBOSE) {
-                System.out.println("Optimising indel parameters for distance-based MIP...");
-            }
-            double[] optimalParams = IndelPeeler.optimiseMuLambda(MIN_MU_LAMBDA_VALUE, MAX_MU_LAMBDA_VALUE, substModelName,
-                    tree, aln);
-
-            PIPSubstModel gapModel = createGapSubstModel(optimalParams[0], optimalParams[1]);
-            if (GRASP.VERBOSE) {
-                System.out.println("Computing column priors under different indel rate categories...");
-                for (int i = 0; i < rates.length; i++) {
-                    System.out.println("Rate category " + i + ": " + rates[i]);
-                }
-            }
 
 
-            Set[] nonGappedLeaveSets = new Set[aln.getWidth()];
-            Set[] ancestorsToRootFromMRCA = new Set[aln.getWidth()];
-            Map<String, Integer> alnMap = aln.getMap();
-            for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-                Set<Integer> S = IdxTree.findNonGappedLeaves(tree, aln, colIdx, alnMap);
-                nonGappedLeaveSets[colIdx] = S;
-                int mrca = IdxTree.findMRCA(tree, S);
-                Set<Integer> A = IdxTree.getAllAncestorsToRoot(mrca, tree);
-                ancestorsToRootFromMRCA[colIdx] = A;
-            }
-            double[][] columnPriors = IndelPeeler.computeColumnPriors(tree, gapModel, rates, GRASP.NTHREADS,
-                    aln.getWidth(), aln, nonGappedLeaveSets, ancestorsToRootFromMRCA, alnMap);
-//
-            if (GRASP.VERBOSE) {
-                System.out.println("Computing prefix sums for indel segment assignment...");
-            }
-            double[][] prefix_sums = IndelSegmentation.computePrefixSums(columnPriors);
 
-            if (GRASP.VERBOSE) {
-                System.out.println("Assigning optimal indel rate segments...");
-            }
 
-            int[][] segments = IndelSegmentation.assignSegments(columnPriors.length, ratePriors,
-                    prefix_sums);
-
-            columnRateCategories = IndelSegmentation.expandSegmentOrder(segments);
-
-        }
-
-        for (int rateIdx = 0; rateIdx < rates.length; rateIdx++) {
-            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
-                // adjust each length by the assigned rate category
-                double adjustedDist = rates[rateIdx] * tree.getDistance(bpidx);
-                rateAdjustedDists[rateIdx][bpidx] = adjustedDist;
-            }
-        }
-
-        calcLogDistPenalties(columnRateCategories, rates, rateAdjustedDists, treeNeighbourAlphaPen);
-
-    }
 
     void calcLogDistPenalties() {
+
+        double[] sorted = Arrays.stream(tree.getValidDistances()).sorted().toArray();
+        double[] penLogSorted = new double[sorted.length];
+        for (int i = 0; i < sorted.length; i++) {
+            double value = sorted[i];
+            if (value == 0.0) {
+                value = 1e-6; // Avoid log(0)
+            }
+            double pen = Math.log(1.0 + 1.0 / value);
+            penLogSorted[i] = pen;
+
+
+        }
+
+        double[] logSorted = penLogSorted;
+        int n = logSorted.length;
+        double medianBranchLength;
+        if (n % 2 == 0) {
+            medianBranchLength =  (logSorted[n / 2 - 1] + logSorted[n / 2]) / 2.0;
+        } else {
+            medianBranchLength =  logSorted[n / 2];
+        }
+
         for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
             for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
                 if (tree.getParent(bpidx) == -1) {
                     continue; // ignore root
                 }
-                double penalty = Math.log(1.0 + 1.0 / tree.getDistance(bpidx));
-                treeNeighbourAlphaPen[colIdx][bpidx] = penalty;
-            }
-        }
-    }
-
-    private static void outputAncestralSolutions(Tree tree,
-                                                 HashMap<Integer, Integer[]> ancestorPositionVars,
-                                                 String OUTPUT,
-                                                 String PREFIX) {
-
-
-        // Create output file path
-        String fastaFilePath = OUTPUT + "/" + PREFIX + "_ancestral_indel.fasta";
-
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(fastaFilePath))) {
-            for (int ancestralIdx : tree.getAncestors()) {
-                Integer[] nodePosVar = ancestorPositionVars.get(ancestralIdx);
-
-                // Write FASTA header
-                writer.write(">N" + tree.getLabel(ancestralIdx));
-                writer.newLine();
-
-                StringBuilder sequenceLine = new StringBuilder();
-                for (int pos = 0; pos < nodePosVar.length; pos++) {
-                    sequenceLine.append(nodePosVar[pos]);
-
-                    // Optional: Add line breaks every 80 characters (standard FASTA format)
-                    if ((pos + 1) % 80 == 0 && pos < nodePosVar.length - 1) {
-                        writer.write(sequenceLine.toString());
-                        writer.newLine();
-                        sequenceLine = new StringBuilder();
-                    }
+                double value = tree.getDistance(bpidx);
+                if (value == 0.0) {
+                    value = 1e-6; // Avoid log(0)
                 }
-
-                // Write any remaining sequence
-                if (!sequenceLine.isEmpty()) {
-                    writer.write(sequenceLine.toString());
-                    writer.newLine();
-                }
+                double penalty = Math.log(1.0 + 1.0 / value);
+                treeNeighbourAlphaPen[colIdx][bpidx] = penalty / medianBranchLength;
             }
-
-            System.out.println("Ancestral indel solutions saved to: " + fastaFilePath);
-
-        } catch (IOException e) {
-            System.err.println("Error writing ancestral sequences to file: " + e.getMessage());
-            System.out.println("Sending to standard output instead.");
-            printAncestralIndels(tree, ancestorPositionVars);
-
-
         }
     }
 
@@ -820,6 +616,10 @@ public class Mip {
     public HashMap<Integer, Integer[]> runMPSolverIndelInference() {
 
 
+        if (GRASP.VERBOSE) {
+            System.out.println("Loading native libraries for Google-OR Tools..." + "\n");
+        }
+
         Loader.loadNativeLibraries(); // link to Google-OR Tools
         this.solver = MPSolver.createSolver(solverName);
 
@@ -830,9 +630,12 @@ public class Mip {
         objective = solver.objective();
 
         if (!this.deadNodes.isEmpty()) {
-            System.out.println("WARNING: input alignment has columns with only gap characters. ");
+            System.out.println("WARNING: input alignment has columns with only gap characters." + "\n");
         }
 
+        if (GRASP.VERBOSE) {
+            System.out.println("Constructing MIP indel model using " + solverName + "..." + "\n");
+        }
         createAncestralPositionVariables();
         createEdgeVariables();
         addPenaltyConstraints();
@@ -846,7 +649,7 @@ public class Mip {
         if (solverName.equalsIgnoreCase("SCIP")) {
             // SCIP creates concurrent solvers - appears to be a bug where other workers
             // are not terminated when a solution is found.
-            System.out.println("SCIP solver detected - using single thread for solving.");
+            System.out.println("SCIP solver chosen - using single thread for solving." + "\n");
             solver.setSolverSpecificParametersAsString("lp/initalgorithm = d");
             solver.setNumThreads(1);
             actualThreadsUsed = 1;
@@ -856,26 +659,25 @@ public class Mip {
         }
 
         if (GRASP.VERBOSE) {
-            System.out.println(solverName + "(" + solver.solverVersion().strip() + ") model build complete. Starting solver with " + actualThreadsUsed + (actualThreadsUsed == 1 ? " thread..." : " threads..."));
+            System.out.println(solverName + "(" + solver.solverVersion().strip() + ") model build complete. Starting solver with " + actualThreadsUsed + (actualThreadsUsed == 1 ? " thread..." : " threads..." + "\n"));
         }
 
         solver.setTimeLimit((long) GRASP.MIP_SOLVER_TIME_LIMIT_MINUTES * 60 * 1000); // convert to milliseconds
 
-
         MPSolver.ResultStatus resultStatus = solver.solve();
 
         if (resultStatus == MPSolver.ResultStatus.OPTIMAL) {
-            System.out.println("Optimal solution found");
-            System.out.println("Objective value: " + objective.value());
+            System.out.println("\nOptimal solution found");
             System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
                     TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
+            printObjectiveComponents();
 
         } else if (resultStatus == MPSolver.ResultStatus.FEASIBLE) {
 
             System.out.println("Feasible solution found");
-            System.out.println("Objective value: " + objective.value());
             System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
                     TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
+            printObjectiveComponents();
 
         } else if (resultStatus == MPSolver.ResultStatus.INFEASIBLE) {
             System.err.println("Indel model is infeasible given the input alignment.");
@@ -904,17 +706,6 @@ public class Mip {
         return ancestralIndels;
     }
 
-    private static boolean allColsOccupied(EnumSeq.Alignment<Enumerable> aln) {
-
-        for (int i = 0; i < aln.getWidth(); i++) {
-            int numSeqsWithContent = aln.getOccupancy(i);
-            if (numSeqsWithContent == 0) {
-                return false;
-            }
-        }
-
-        return true;
-    }
 
     public static HashMap<Integer, Integer[]> createBinarySeqMap(EnumSeq.Alignment<Enumerable> aln, IdxTree tree) {
 
@@ -939,26 +730,6 @@ public class Mip {
 
         return binarySeqMap;
     }
-
-    private void
-    calcLogDistPenalties(int[] columnRateCategories, double[] rates,
-                                      double[][] rateAdjustedDists, double[][] treeNeighbourAlphaPen) {
-
-        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-            int rateIdx;
-            if (GRASP.RANDOM_RATES) {
-                rateIdx = new Random().nextInt(rates.length);
-            } else {
-                rateIdx = columnRateCategories[colIdx];
-            }
-
-            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
-                double penalty = Math.log(1 + 1/rateAdjustedDists[rateIdx][bpidx]);
-                treeNeighbourAlphaPen[colIdx][bpidx] = penalty;
-            }
-        }
-    }
-
 
     private PIPSubstModel createGapSubstModel(double mu, double lambda) {
         PIPSubstModel gapModel;
@@ -1052,193 +823,178 @@ public class Mip {
 
     private void createEdgeVariables() {
 
+        final double INF = Double.POSITIVE_INFINITY;
         HashMap<Integer, List<EdgeKey>> bypassMapByNode = computeBypassMap();
 
+        // ---- site variables --------------------------------------------------------------
         for (int ancestorIdx : tree.getAncestors()) {
 
-            // only the array is allocated here; each variable is created once, below
             MPVariable[] seqVars = new MPVariable[alnPog.maxsize()];
+            int[] consts = new int[seqVars.length];
             this.ancestorPositionVars.put(ancestorIdx, seqVars);
-            // initialize the variables for each node in the alignment POG
+            this.siteConst.put(ancestorIdx, consts);
+
             for (int nodeIdx = 0; nodeIdx < seqVars.length; nodeIdx++) {
 
-                // skipped sites share the variable of the previous site
-                if (this.nodesToSkip.contains(nodeIdx)) {
+                if (this.nodesToSkip.contains(nodeIdx)) {            // shares the previous site's state
                     seqVars[nodeIdx] = seqVars[nodeIdx - 1];
+                    consts[nodeIdx] = consts[nodeIdx - 1];
                     continue;
                 }
 
-                // sites with a fixed value: dead sites and forced-absent sites are 0,
-                if (this.deadNodes.contains(nodeIdx)) {
+                if (this.deadNodes.contains(nodeIdx)) {              // all-gap column: constant 0
                     seqVars[nodeIdx] = solver.makeBoolVar("");
                     seqVars[nodeIdx].setUb(0);
-                    continue;
-                }
-
-                Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
-                if (forced != null && forced.contains(ancestorIdx)) {
-                    seqVars[nodeIdx] = solver.makeBoolVar("");
-                    seqVars[nodeIdx].setUb(0);
+                    consts[nodeIdx] = 0;
                     continue;
                 }
 
                 List<EdgeKey> bypassing = bypassMapByNode.get(nodeIdx);
+                Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
 
-                // no edge bypasses this site: it is always present
-                if (bypassing.isEmpty()) {
-                    seqVars[nodeIdx] = solver.makeBoolVar( "");
-                    seqVars[nodeIdx].setLb(1);
+                if (forced != null && forced.contains(ancestorIdx)) {   // outside the insertion subtree: constant 0
+                    if (bypassing.isEmpty()) {
+                        throw new IllegalStateException("Ancestor " + ancestorIdx + " site " + nodeIdx
+                                + " is forced absent but no edge bypasses it");
+                    }
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setUb(0);
+                    consts[nodeIdx] = 0;
                     continue;
                 }
 
-                // otherwise the site is present exactly when no bypassing edge is used:
-                // site + sum(bypassing edges) = 1
-                seqVars[nodeIdx] = solver.makeBoolVar("");
-                MPConstraint constraint = solver.makeConstraint(1, 1);
-                constraint.setCoefficient(seqVars[nodeIdx], 1);
-                for (EdgeKey key : bypassing) {
-                    EdgeKey edgeKeyTo = new EdgeKey(key.from, key.to, ancestorIdx);
-                    if (!this.edges.containsKey(edgeKeyTo)) {
-                        this.edges.put(edgeKeyTo, solver.makeBoolVar(""));
-                    }
-                    constraint.setCoefficient(this.edges.get(edgeKeyTo), 1);
+                if (bypassing.isEmpty()) {                            // always present: constant 1
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setLb(1);
+                    consts[nodeIdx] = 1;
+                    continue;
                 }
+
+                // site + sum(bypassing edges) = 1
+                consts[nodeIdx] = -1;
+                seqVars[nodeIdx] = solver.makeBoolVar("");
+                MPVariable[] vars = new MPVariable[bypassing.size() + 1];
+                double[] coefs = new double[vars.length];
+                vars[0] = seqVars[nodeIdx];
+                coefs[0] = 1;
+                int n = 1;
+                for (EdgeKey key : bypassing) {
+                    EdgeKey edgeKey = new EdgeKey(key.from(), key.to(), ancestorIdx);
+                    MPVariable e = this.edges.get(edgeKey);
+                    if (e == null) {
+                        e = solver.makeBoolVar("");
+                        this.edges.put(edgeKey, e);
+                    }
+                    vars[n] = e;
+                    coefs[n] = 1;
+                    n++;
+                }
+                addRow(1, 1, vars, coefs);
             }
         }
 
+        // ---- single insertion (Dollo): child <= parent; a carrier leaf forces its parent present ----
         for (int ancestorIdx : tree.getAncestors()) {
+            MPVariable[] parentVars = this.ancestorPositionVars.get(ancestorIdx);
             for (int childIdx : tree.getChildren(ancestorIdx)) {
                 for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
 
-                    Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);   // keyed by site
-                    if (forced != null && forced.contains(ancestorIdx)) {
-                        continue;   // insertion branch: nothing is required of the parent
-                    }
+                    if (this.nodesToSkip.contains(nodeIdx) || this.deadNodes.contains(nodeIdx)) continue;
 
-                    MPVariable parent = this.ancestorPositionVars.get(ancestorIdx)[nodeIdx];
+                    Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
+                    if (forced != null && forced.contains(ancestorIdx)) continue;   // insertion branch
+
+                    MPVariable parent = parentVars[nodeIdx];
 
                     if (tree.isLeaf(childIdx)) {
-                        if (this.extantBinarySeqs.get(childIdx)[nodeIdx] == NON_GAP) {   // check index base
-                            parent.setLb(1);   // a carrier needs a residue above it
+                        if (this.extantBinarySeqs.get(childIdx)[nodeIdx] == NON_GAP) {
+                            parent.setLb(1);
                         }
                         continue;
                     }
 
-                    if (forced != null && forced.contains(childIdx)) {
-                        continue;   // child is forced absent: trivially satisfied
-                    }
+                    if (forced != null && forced.contains(childIdx)) continue;      // child forced absent
+
+                    int pc = this.siteConst.get(ancestorIdx)[nodeIdx];
+                    int cc = this.siteConst.get(childIdx)[nodeIdx];
+                    if (pc == 1 || cc == 0) continue;                               // trivially satisfied
+                    if (pc >= 0 && cc >= 0) continue;
 
                     MPVariable child = this.ancestorPositionVars.get(childIdx)[nodeIdx];
-                    MPConstraint constraint = solver.makeConstraint(-Double.POSITIVE_INFINITY, 0);
-                    constraint.setCoefficient(child, 1);      // child <= parent
-                    constraint.setCoefficient(parent, -1);
+                    addRow(Double.NEGATIVE_INFINITY, 0, new MPVariable[]{child, parent}, new double[]{1, -1});
                 }
             }
         }
 
+        // ---- edge costs: BETA * (w - best) per edge used -------------------------------------
         for (int ancestorIdx : tree.getAncestors()) {
 
-            HashMap<Integer, HashMap<Integer, Double>> ancestralPog = new HashMap<>();
-            HashMap<Integer, HashMap<Integer, Double>> weightedAncestralPog = this.weightedAncestralPogs.get(ancestorIdx);
-            for (int key : weightedAncestralPog.keySet()) {
-                ancestralPog.put(key, weightedAncestralPog.get(key));
-            }
-
+            HashMap<Integer, HashMap<Integer, Double>> pog = this.weightedAncestralPogs.get(ancestorIdx);
             MPVariable[] seq = this.ancestorPositionVars.get(ancestorIdx);
-            for (Map.Entry<Integer, HashMap<Integer, Double>> e : ancestralPog.entrySet()) {
+
+            for (Map.Entry<Integer, HashMap<Integer, Double>> e : pog.entrySet()) {
                 int from = e.getKey();
                 HashMap<Integer, Double> values = e.getValue();
+                if (values.isEmpty()) continue;
+
                 double min = Double.POSITIVE_INFINITY;
-                for (Map.Entry<Integer, Double> f : values.entrySet()) {
-                    double weight = f.getValue();
-                    if (weight < min) {
-                        min = weight;
-                    }
-                }
+                for (double weight : values.values()) min = Math.min(min, weight);
 
                 for (Map.Entry<Integer, Double> f : values.entrySet()) {
-                    double weight = f.getValue();
-                    double cost = weight - min;
-                    if (cost == 0) {
-                        continue;
+                    int to = f.getKey();
+                    double cost = f.getValue() - min;
+                    if (cost == 0) continue;
+
+                    double weighted = BETA * cost;
+                    EdgeKey edgeKey = new EdgeKey(from, to, ancestorIdx);
+
+                    boolean adjacent = true;                       // adjacent, or only jumps over dead sites
+                    for (int p = from + 1; p < to; p++) {
+                        if (!this.deadNodes.contains(p)) { adjacent = false; break; }
                     }
 
+                    if (adjacent) {
+                        if (this.nodesToSkip.contains(to)) continue;       // inside a skipped block
 
+                        MPVariable edge = solver.makeBoolVar("");
+                        this.edges.put(edgeKey, edge);
+
+                        // edge >= seq[from] + seq[to] - 1 ; virtual start/end count as the constant 1
+                        double lb = -1;
+                        MPConstraint row = solver.makeConstraint(0, INF);
+                        row.setCoefficient(edge, 1);
+                        if (from < 0) lb += 1;
+                        else row.setCoefficient(seq[from], row.getCoefficient(seq[from]) - 1);
+                        if (to >= nPos) lb += 1;
+                        else row.setCoefficient(seq[to], row.getCoefficient(seq[to]) - 1);
+                        row.setLb(lb);
+
+                        addTerm(objE, edge, weighted);
+                    } else {
+                        MPVariable edge = this.edges.get(edgeKey);         // bypass edge: already created above
+                        if (edge != null) addTerm(objE, edge, weighted);
+                    }
                 }
-
-
             }
-
-
         }
     }
 
+    /** intermediate site -> the edges (from, to) that jump over it (ancestor index is a placeholder). */
+    private HashMap<Integer, List<EdgeKey>> computeBypassMap() {
+        HashMap<Integer, List<EdgeKey>> map = new HashMap<>();
+        for (int i = 0; i < alnPog.maxsize(); i++) map.put(i, new ArrayList<>());
 
-
-    private  HashMap<Integer, List<EdgeKey>> computeBypassMap() {
-        HashMap<Integer, List<EdgeKey>> bypassMapByNode = new HashMap<>();
-        for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
-
-            ArrayList<EdgeKey> bypassingEdges = new ArrayList<>();
-            int[] fwdEdges = null;
-            if (!this.deadNodes.contains(nodeIdx)) {
-                fwdEdges = getForwardEdges(nodeIdx);
-            }
-
-            for (int posTo : fwdEdges) {
-                for (int intermediatePos = nodeIdx + 1; intermediatePos < posTo; intermediatePos++) {
-                    bypassingEdges.add(new EdgeKey(nodeIdx, intermediatePos, 0));
+        for (int from = VIRTUAL_START; from < alnPog.maxsize(); from++) {
+            if (from != VIRTUAL_START && this.deadNodes.contains(from)) continue;
+            for (int to : getForwardEdges(from)) {
+                for (int mid = from + 1; mid < to; mid++) {
+                    if (!this.deadNodes.contains(mid)) {
+                        map.get(mid).add(new EdgeKey(from, to, 0));
+                    }
                 }
             }
-            bypassMapByNode.put(nodeIdx, bypassingEdges);
         }
-
-        return bypassMapByNode;
-    }
-
-    private void addEdgeConstraint(int ancestorIdx, int nodeIdx) {
-        int iPrimeIndex = Arrays.stream(getBackwardEdges(nodeIdx)).max().orElseThrow();
-        MPVariable aKIPrime = null;
-        double constant = 0;
-        if (iPrimeIndex == VIRTUAL_START) {
-            constant = 1;
-        } else {
-            aKIPrime = this.ancestorPositionVars.get(ancestorIdx)[iPrimeIndex];
-        }
-
-        List<MPVariable> edgesBypassingI = new LinkedList<>();
-        for (int posTo : getForwardEdges(iPrimeIndex)) {
-            if (posTo <= nodeIdx) {
-                continue;
-            }
-            MPVariable edge;
-            if (getBackwardEdges(posTo).length == 1) {
-                edge = this.ancestorPositionVars.get(ancestorIdx)[posTo];
-            } else {
-                edge = this.edges.get(new EdgeKey(iPrimeIndex, posTo, ancestorIdx));
-            }
-            edgesBypassingI.add(edge);
-        }
-
-        List<MPVariable> edgesBypassingIPrime = new LinkedList<>();
-        for (int posFrom : getBackwardEdges(nodeIdx)) {
-            if (posFrom == iPrimeIndex) {
-                continue;
-            }
-            MPVariable edge = this.edges.get(new EdgeKey(posFrom, nodeIdx, ancestorIdx));
-            edgesBypassingIPrime.add(edge);
-        }
-
-        MPConstraint constraint = solver.makeConstraint(constant, constant);
-        // nodes can also exist as edges, need to account for this in the constraint coefficients
-        double ancExisting = constraint.getCoefficient(this.ancestorPositionVars.get(ancestorIdx)[nodeIdx]);
-        constraint.setCoefficient(this.ancestorPositionVars.get(ancestorIdx)[nodeIdx], ancExisting + 1);
-        if (aKIPrime != null) {
-            double existing = constraint.getCoefficient(aKIPrime);
-            constraint.setCoefficient(aKIPrime, existing + -1);
-        }
-        addConstraintSum(constraint, edgesBypassingI, 1);
-        addConstraintSum(constraint, edgesBypassingIPrime, -1);
+        return map;
     }
 
     /**
@@ -1279,245 +1035,101 @@ public class Mip {
 
     }
 
-
-    private void addConstraintSum(MPConstraint constraint, List<MPVariable> vars, double coefficient) {
-        for (MPVariable var : vars) {
-            double existing = constraint.getCoefficient(var);
-            constraint.setCoefficient(var, existing + coefficient);
-        }
-    }
-
-
+    /**
+    *  - dead columns, and sites that are always present, contribute nothing (diff = 0, pen = 0)
+    *  - the previous column is literally pos - 1 (a dead column there is a constant 0 on both sides)
+     *  *  - Dobj += Weight * RATIO * diff ;  Pobj += openingPenalty(branch) * pen
+    */
     private void addPenaltyConstraints() {
 
+        final double INF = Double.POSITIVE_INFINITY;
+        final double NINF = Double.NEGATIVE_INFINITY;
 
-        for (int ancestralIdx : tree.getAncestors()) {
+        for (int anc : tree.getAncestors()) {
+            MPVariable[] k = ancestorPositionVars.get(anc);      // parent presence
+            int[] kc = siteConst.get(anc);
 
-            MPVariable[] nodePosVar = ancestorPositionVars.get(ancestralIdx);
+            for (int child : tree.getChildren(anc)) {
 
-            for (int childIdx : tree.getChildren(ancestralIdx)) {
+                boolean leaf = tree.isLeaf(child);
+                Integer[] x = leaf ? extantBinarySeqs.get(child) : null;
+                MPVariable[] l = leaf ? null : ancestorPositionVars.get(child);   // child presence
+                int[] lc = leaf ? null : siteConst.get(child);
 
+                MPVariable[] d = new MPVariable[nPos];           // null == constant 0
                 MPVariable[] pen = new MPVariable[nPos];
-
-                Integer[] nodeNeighbourPosVar = null;
-                MPVariable[] nodeNeighborPosVarAncestor = null;
-                MPVariable[] diffPos = null;
-
-                boolean isExtant = false;
-                if (tree.isLeaf(childIdx)) {
-                    nodeNeighbourPosVar = extantBinarySeqs.get(childIdx);
-                    isExtant = true;
-                } else {
-                    nodeNeighborPosVarAncestor = ancestorPositionVars.get(childIdx);
-                    MPVariable lastVar = null;
-
-                    diffPos = new MPVariable[nPos];
-                    for (int pos = 0; pos < nPos; pos++) {
-
-                        if (this.deadNodes.contains(pos)) {
-                            continue;
-                        }
-
-                        if (this.nodesToSkip.contains(pos)) {
-                            diffPos[pos] = lastVar;
-                        } else {
-                            diffPos[pos] = solver.makeBoolVar("");
-                            lastVar = diffPos[pos];
-                        }
-                    }
-                }
 
                 for (int pos = 0; pos < nPos; pos++) {
 
-                    if (this.deadNodes.contains(pos)) {
+                    if (deadNodes.contains(pos)) continue;
+
+                    if (nodesToSkip.contains(pos)) {             // merged block: shares the head's diff
+                        d[pos] = d[pos - 1];
                         continue;
                     }
 
-                    if (isExtant) {
+                    if (kc[pos] == 1) continue;                  // always present: no diff, no penalty
 
-                        if (this.nodesToSkip.contains(pos)) {
-                            this.diff.put(new DiffKey(ancestralIdx, childIdx, pos),
-                                    this.diff.get(new DiffKey(ancestralIdx, childIdx, pos - 1)));
-                            continue;
+                    if (!leaf && kc[pos] >= 0 && kc[pos] == lc[pos]) continue;   // both constant and equal
+
+                    // ---------------- difference variable ----------------
+                    if (leaf) {
+                        if (x[pos] == NON_GAP) {                 // diff = 1 - k
+                            d[pos] = solver.makeBoolVar("");
+                            addRow(1, 1, new MPVariable[]{d[pos], k[pos]}, new double[]{1, 1});
+                        } else {                                 // diff = k
+                            d[pos] = k[pos];
                         }
-
-                        // constraint - difference variables
-
-                        if (nodeNeighbourPosVar[pos] == 1) {
-                            // constraint: diff == 1 - nodePosVar[pos]
-                            // rearrange: diff + nodePosVar[pos] == 1
-                            MPVariable diffVar = solver.makeBoolVar("");
-                            MPConstraint c = solver.makeConstraint(1, 1);
-                            c.setCoefficient(diffVar, 1.0);
-                            c.setCoefficient(nodePosVar[pos], 1.0);
-                            this.diff.put(new DiffKey(ancestralIdx, childIdx, pos), diffVar);
-
-                        } else if (nodeNeighbourPosVar[pos] == 0) {
-                            this.diff.put(new DiffKey(ancestralIdx, childIdx, pos), nodePosVar[pos]);
-                        }
-
-                        // gap penalty constraints
-                        if (pos == 0) {
-                            // pen[0] == diff[0]
-                            pen[pos] = solver.makeBoolVar("");
-                            MPConstraint c = solver.makeConstraint(0, 0);
-                            c.setCoefficient(pen[pos], 1.0);
-                            c.setCoefficient(this.diff.get(new DiffKey(ancestralIdx, childIdx, pos)), -1.0);
-                        } else {
-
-                            if (nodeNeighbourPosVar[pos - 1] == 1 && nodeNeighbourPosVar[pos] == 0) {
-                                pen[pos] = nodePosVar[pos];
-
-                            } else if (nodeNeighbourPosVar[pos - 1] == 0 && nodeNeighbourPosVar[pos] == 1) {
-                                pen[pos] = solver.makeBoolVar("");
-                                MPConstraint constraint = solver.makeConstraint(1,1);
-                                constraint.setCoefficient(pen[pos], 1);
-                                constraint.setCoefficient(nodePosVar[pos], 1);
-
-                            } else if (nodeNeighbourPosVar[pos - 1] == 1 && nodeNeighbourPosVar[pos] == 1) {
-                                pen[pos] = solver.makeBoolVar("");
-                                MPConstraint constraint = solver.makeConstraint(0,Double.POSITIVE_INFINITY);
-                                constraint.setCoefficient(pen[pos], 1.0);
-                                constraint.setCoefficient(nodePosVar[pos - 1], -1.0);
-                                constraint.setCoefficient(nodePosVar[pos], 1.0);
-
-                            } else if (nodeNeighbourPosVar[pos - 1] == 0 && nodeNeighbourPosVar[pos] == 0) {
-                                pen[pos] = solver.makeBoolVar("");
-                                MPConstraint constraint = solver.makeConstraint(0, Double.POSITIVE_INFINITY);
-                                constraint.setCoefficient(pen[pos], 1.0);
-                                constraint.setCoefficient(nodePosVar[pos], -1.0);
-                                constraint.setCoefficient(nodePosVar[pos - 1], 1.0);
-                            }
-                        }
-
-                        double penCoeff = objective.getCoefficient(pen[pos]);
-                        objective.setCoefficient(pen[pos],  penCoeff + treeNeighbourAlphaPen[pos][childIdx]);
-                        DiffKey diffKey = new DiffKey(ancestralIdx, childIdx, pos);
-                        double diffCoeff = objective.getCoefficient(this.diff.get(diffKey));
-                        objective.setCoefficient(this.diff.get(diffKey),  diffCoeff + this.nodeWeights[pos]);
-
                     } else {
-
-                        if (this.nodesToSkip.contains(pos)) {
-                            continue;
-                        }
-
-                        //Absolute difference constraints
-                        // diff_pos[pos] <= node_pos_var[pos] + node_neighbor_pos_var[pos]
-                        MPConstraint c1 = solver.makeConstraint(Double.NEGATIVE_INFINITY, 0);
-                        c1.setCoefficient(diffPos[pos], 1.0);
-                        c1.setCoefficient(nodePosVar[pos], -1.0);
-                        c1.setCoefficient(nodeNeighborPosVarAncestor[pos], -1.0);
-
-                        // diff_pos[pos] >= node_pos_var[pos] - node_neighbor_pos_var[pos]
-                        MPConstraint c2 = solver.makeConstraint(0.0, Double.POSITIVE_INFINITY);
-                        c2.setCoefficient(diffPos[pos], 1.0);
-                        c2.setCoefficient(nodePosVar[pos], -1.0);
-                        c2.setCoefficient(nodeNeighborPosVarAncestor[pos], 1.0);
-
-                        // diff_pos[pos] >= node_neighbor_pos_var[pos] - node_pos_var[pos]
-                        MPConstraint c3 = solver.makeConstraint(0.0, Double.POSITIVE_INFINITY);
-                        c3.setCoefficient(diffPos[pos], 1.0);
-                        c3.setCoefficient(nodeNeighborPosVarAncestor[pos], -1.0);
-                        c3.setCoefficient(nodePosVar[pos], 1.0);
-
-                        // diff_pos[pos] <= 2 - node_neighbor_pos_var[pos] - node_pos_var[pos]
-                        MPConstraint c4 = solver.makeConstraint(Double.NEGATIVE_INFINITY, 2.0);
-                        c4.setCoefficient(diffPos[pos], 1.0);
-                        c4.setCoefficient(nodeNeighborPosVarAncestor[pos], 1.0);
-                        c4.setCoefficient(nodePosVar[pos], 1.0);
-
-                        c1.setIsLazy(true);
-                        c4.setIsLazy(true);
-
-                        pen[pos] = solver.makeBoolVar("");
-                        if (pos == 0) {
-                            MPConstraint c5 = solver.makeConstraint(0, 0);
-                            c5.setCoefficient(pen[pos], 1.0);
-                            c5.setCoefficient(diffPos[pos], -1.0);
-                        } else {
-
-                            // detect if sequence has changed
-                            MPConstraint c0 = solver.makeConstraint(0, Double.POSITIVE_INFINITY);
-                            c0.setCoefficient(pen[pos], 1);
-                            c0.setCoefficient(diffPos[pos], -1);
-
-                            // dead columns have no diff variable (diff is always 0 there)
-                            if (!this.deadNodes.contains(pos - 1)) {
-                                c0.setCoefficient(diffPos[pos - 1], 1);
-                            }
-
-//                            c0.setCoefficient(diffPos[pos - 1], 1);
-
-                            List<MPVariable> parentEdgesBypassingI = new LinkedList<>();
-                            List<MPVariable> childEdgesBypassingI = new LinkedList<>();
-                            // get the set of edges that leave i-1 AND BYPASS i
-
-                            if (!this.deadNodes.contains(pos - 1)) {
-                                for (int posTo : getForwardEdges(pos - 1)) {
-
-                                    if (posTo > pos) {
-                                        MPVariable parentEdge;
-                                        MPVariable childEdge;
-                                        if (getBackwardEdges(posTo).length == 1) {
-                                            parentEdge = nodePosVar[posTo];
-                                            childEdge = nodeNeighborPosVarAncestor[posTo];
-                                        } else {
-                                            parentEdge = this.edges.get(new EdgeKey(pos - 1, posTo, ancestralIdx));
-                                            childEdge = this.edges.get(new EdgeKey(pos - 1, posTo, childIdx));
-                                        }
-                                        parentEdgesBypassingI.add(parentEdge);
-                                        childEdgesBypassingI.add(childEdge);
-                                    }
-                                }
-                            }
-
-                            // get the set of edges that enter i and bypass i-1
-                            List<MPVariable> parentEdgesBypassingIMinus1 = new LinkedList<>();
-                            List<MPVariable> childEdgesBypassingIMinus1 = new LinkedList<>();
-
-                            if (!this.deadNodes.contains(pos)) {
-                                for (int posFrom : getBackwardEdges(pos)) {
-
-                                    if (posFrom < pos - 1) {
-
-                                        MPVariable parentEdge;
-                                        MPVariable childEdge;
-                                        if (getBackwardEdges(pos).length == 1) {
-                                            parentEdge = nodePosVar[pos];
-                                            childEdge = nodeNeighborPosVarAncestor[pos];
-                                        } else {
-                                            parentEdge = this.edges.get(new EdgeKey(posFrom, pos, ancestralIdx));
-                                            childEdge = this.edges.get(new EdgeKey(posFrom, pos, childIdx));
-                                        }
-
-                                        parentEdgesBypassingIMinus1.add(parentEdge);
-                                        childEdgesBypassingIMinus1.add(childEdge);
-                                    }
-                                }
-                            }
-
-                            MPConstraint parentConstraint = solver.makeConstraint(-1, Double.POSITIVE_INFINITY);
-                            parentConstraint.setCoefficient(pen[pos], 1.0);
-                            parentConstraint.setCoefficient(diffPos[pos], -1.0);
-                            addConstraintSum(parentConstraint, parentEdgesBypassingI, -1);
-                            addConstraintSum(parentConstraint, parentEdgesBypassingIMinus1, -1);
-
-                            MPConstraint childConstraint = solver.makeConstraint(-1, Double.POSITIVE_INFINITY);
-                            childConstraint.setCoefficient(pen[pos], 1.0);
-                            childConstraint.setCoefficient(diffPos[pos], -1.0);
-                            addConstraintSum(childConstraint, childEdgesBypassingI, -1);
-                            addConstraintSum(childConstraint, childEdgesBypassingIMinus1, -1);
-
-                        }
-
-                        double existingPen = objective.getCoefficient(pen[pos]);
-                        objective.setCoefficient(pen[pos], existingPen +  treeNeighbourAlphaPen[pos][childIdx]);
-
-                        double existingDiff = objective.getCoefficient(diffPos[pos]);
-                        objective.setCoefficient(diffPos[pos], existingDiff + this.nodeWeights[pos]);
-
+                        d[pos] = solver.makeBoolVar("");
+                        MPVariable[] v = {d[pos], k[pos], l[pos]};
+                        addRow(NINF, 0, v, new double[]{1, -1, -1}).setIsLazy(true);   // d <= k + l
+                        addRow(0, INF,  v, new double[]{1, -1,  1});                   // d >= k - l
+                        addRow(0, INF,  v, new double[]{1,  1, -1});                   // d >= l - k
+                        addRow(NINF, 2, v, new double[]{1,  1,  1}).setIsLazy(true);   // d <= 2 - k - l
                     }
+
+                    // ---------------- gap-opening variable ----------------
+                    if (pos == 0) {
+                        pen[pos] = d[pos];
+                    } else {
+                        int prev = pos - 1;
+                        if (leaf) {
+                            boolean xp = x[prev] == NON_GAP;
+                            boolean xc = x[pos] == NON_GAP;
+                            if (xp && !xc) {                                   // (1,0): pen = k[pos]
+                                pen[pos] = k[pos];
+                            } else if (!xp && xc) {                            // (0,1): pen = 1 - k[pos]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(1, 1, new MPVariable[]{pen[pos], k[pos]}, new double[]{1, 1});
+                            } else if (xp) {                                   // (1,1): pen >= k[prev] - k[pos]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(0, INF, new MPVariable[]{pen[pos], k[prev], k[pos]}, new double[]{1, -1, 1});
+                            } else {                                           // (0,0): pen >= k[pos] - k[prev]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(0, INF, new MPVariable[]{pen[pos], k[pos], k[prev]}, new double[]{1, -1, 1});
+                            }
+                        } else {
+                            pen[pos] = solver.makeBoolVar("");
+
+                            // pen >= diff[pos] - diff[prev]   (diff[prev] == null means constant 0)
+                            if (d[prev] != null) {
+                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos], d[prev]}, new double[]{1, -1, 1});
+                            } else {
+                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos]}, new double[]{1, -1});
+                            }
+                            // pen >= l[prev] + (1-k[prev]) + (1-l[pos]) + k[pos] - 3
+                            addRow(-1, INF, new MPVariable[]{pen[pos], l[prev], k[prev], l[pos], k[pos]},
+                                    new double[]{1, -1, 1, 1, -1});
+                            // pen >= l[pos] + (1-k[pos]) + (1-l[prev]) + k[prev] - 3
+                            addRow(-1, INF, new MPVariable[]{pen[pos], l[pos], k[pos], l[prev], k[prev]},
+                                    new double[]{1, -1, 1, 1, -1});
+                        }
+                    }
+
+                    // ---------------- objective components ----------------
+                    addTerm(objD, d[pos],   nodeWeights[pos] * RATIO);
+                    addTerm(objP, pen[pos], treeNeighbourAlphaPen[pos][child]);
                 }
             }
         }
@@ -1529,5 +1141,223 @@ public class Mip {
      */
     record EdgeKey(int from, int to, int ancestorIdx) {}
     record DiffKey(int ancestorIdx, int childIdx, int pos) {}
+
+
+//    void calcColRates() {
+//        System.out.println("Inferring positions");
+//        Prediction bepIndels = Prediction.PredictByParsimony(pogTree); // Prediction.PredictByBidirEdgeParsimony(pogTree);
+//        bepIndels.getJoint(GRASP.MODEL, GRASP.RATES);
+//
+//        System.out.println("Retrieving POGS");
+//        Map<Object, POGraph> pogs = bepIndels.getAncestors(GRASP.Inference.JOINT);
+//        String[] ancnames = new String[pogs.size()];
+//        Object[][] ancSeqsGappy = new Object[pogs.size()][];
+//        Object[][] ancSeqsNoGap = new Object[pogs.size()][];
+//        System.out.println("Extracting column rates");
+//        GRASP.extractAncestralSequences(ancSeqsGappy, ancSeqsNoGap, pogs, bepIndels, ancnames);
+//        Double[] columnRates = new Double[aln.getWidth()];
+//        double[] rateSampleCollection = TrAVIS.calculateColumnIndelRates(bepIndels.getTree(), aln, ancSeqsGappy, columnRates);
+//        double[] rates;
+//        double[] ratePriors;
+//        RateModel zig;
+//
+//        if (rateSampleCollection.length > 0) {
+//            System.out.println("Fitting zero-inflated gamma mixture model to column indel rate samples...");
+////                    zig = RateModel.bestfit(Arrays.stream(rateSampleCollection).toArray(), 42);
+//            ZeroInflatedGamma gd = ZeroInflatedGamma.fitMLE(Arrays.stream(rateSampleCollection).toArray(),42);
+//            ZeroInflatedGamma gd1 = new ZeroInflatedGamma(gd.getZIP(), gd.getShape(), 1.0/gd.getShape(), 42);
+////                    double[] test = zig.getMeanGammaRates(GRASP.NUM_GAMMA_CATEGORIES);
+////                    System.out.println(Arrays.toString(test));
+//            System.out.println(gd1.getTrAVIS());
+////                    System.out.println(gd1.getTrAVIS());
+//            rates = gd1.getMeanGammaRates(GRASP.NUM_GAMMA_CATEGORIES);
+//            System.out.println(Arrays.toString(rates));
+//
+//        } else {
+//            rates = new double[GRASP.NUM_GAMMA_CATEGORIES];
+//            Arrays.fill(rates, 1.0);
+//        }
+//
+//        ratePriors = new double[GRASP.NUM_GAMMA_CATEGORIES];
+//        Arrays.fill(ratePriors, Math.log(1.0 / GRASP.NUM_GAMMA_CATEGORIES));
+//
+//        double[][] rateAdjustedDists = new double[rates.length][tree.getSize()];
+//        int[] columnRateCategories = null;
+//
+//        if (GRASP.RANDOM_RATES) {
+//            System.out.println("Random indel rates selected - assigning random rates to each column...");
+//        } else if (GRASP.SIMPLE_RATES) {
+//            double[] gapOccupancy = new double[aln.getWidth()];
+//            for (int i = 0; i < aln.getWidth(); i++) {
+//                gapOccupancy[i] = 1 - (aln.getOccupancy(i) / (double) aln.getHeight());
+//            }
+//
+//            int numSections = rates.length;
+//            Binner splitter = new Binner.QuantileBinner(numSections, false);
+//            splitter.fit(gapOccupancy, true);
+//            System.out.println(Arrays.toString(splitter.getBinEdges()));
+//            columnRateCategories = new int[aln.getWidth()];
+//            for (int i = 0; i < aln.getWidth(); ++i) {
+//                double occupancy = gapOccupancy[i];
+//                int rateCategory = splitter.transform(occupancy);
+//                columnRateCategories[i] = rateCategory;
+//            }
+//
+//        } else {
+//            if (GRASP.VERBOSE) {
+//                System.out.println("Optimising indel parameters for distance-based MIP...");
+//            }
+//            double[] optimalParams = IndelPeeler.optimiseMuLambda(MIN_MU_LAMBDA_VALUE, MAX_MU_LAMBDA_VALUE, substModelName,
+//                    tree, aln);
+//
+//            PIPSubstModel gapModel = createGapSubstModel(optimalParams[0], optimalParams[1]);
+//            if (GRASP.VERBOSE) {
+//                System.out.println("Computing column priors under different indel rate categories...");
+//                for (int i = 0; i < rates.length; i++) {
+//                    System.out.println("Rate category " + i + ": " + rates[i]);
+//                }
+//            }
+//
+//
+//            Set[] nonGappedLeaveSets = new Set[aln.getWidth()];
+//            Set[] ancestorsToRootFromMRCA = new Set[aln.getWidth()];
+//            Map<String, Integer> alnMap = aln.getMap();
+//            for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
+//                Set<Integer> S = IdxTree.findNonGappedLeaves(tree, aln, colIdx, alnMap);
+//                nonGappedLeaveSets[colIdx] = S;
+//                int mrca = IdxTree.findMRCA(tree, S);
+//                Set<Integer> A = IdxTree.getAllAncestorsToRoot(mrca, tree);
+//                ancestorsToRootFromMRCA[colIdx] = A;
+//            }
+//            double[][] columnPriors = IndelPeeler.computeColumnPriors(tree, gapModel, rates, GRASP.NTHREADS,
+//                    aln.getWidth(), aln, nonGappedLeaveSets, ancestorsToRootFromMRCA, alnMap);
+////
+//            if (GRASP.VERBOSE) {
+//                System.out.println("Computing prefix sums for indel segment assignment...");
+//            }
+//            double[][] prefix_sums = IndelSegmentation.computePrefixSums(columnPriors);
+//
+//            if (GRASP.VERBOSE) {
+//                System.out.println("Assigning optimal indel rate segments...");
+//            }
+//
+//            int[][] segments = IndelSegmentation.assignSegments(columnPriors.length, ratePriors,
+//                    prefix_sums);
+//
+//            columnRateCategories = IndelSegmentation.expandSegmentOrder(segments);
+//
+//        }
+//
+//        for (int rateIdx = 0; rateIdx < rates.length; rateIdx++) {
+//            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
+//                // adjust each length by the assigned rate category
+//                double adjustedDist = rates[rateIdx] * tree.getDistance(bpidx);
+//                rateAdjustedDists[rateIdx][bpidx] = adjustedDist;
+//            }
+//        }
+//
+//        calcLogDistPenalties(columnRateCategories, rates, rateAdjustedDists, treeNeighbourAlphaPen);
+//
+//    }
+//
+//    /**
+//     * Create a latent states belonging to a Gaussian mixture model for the number of null starts in each
+//     * sequence. This is used to estimate the indel rate for each sequence and assign a penalty
+//     * to each sequence based on the number of gap openings.
+//     */
+//    void calcSeqRates() {
+//        Object[] entryObjects = new Object[aln.getHeight()];
+//        String[] entryStrings = new String[aln.getHeight()];
+//        Set<Object> entrySet = new HashSet<>();
+//        Double[] entryValues = new Double[aln.getHeight()];
+//        EnumSeq[] seqs = aln.getArray();
+//        for (int i = 0; i < aln.getHeight(); i++) {
+//            int bpidx = tree.getIndex(seqs[i].getName());
+//            if (bpidx < 0) {
+//                System.err.println("no node found with name : " + seqs[i].getName());
+//            } else {
+//                entryStrings[i] = seqs[i].getName();
+//                entryObjects[i] = entryStrings[i];
+//                entrySet.add(tree.getLabel(bpidx));
+//                // train on the number of gap openings
+//                entryValues[i] = (double) seqs[i].getNNullStarts();
+//            }
+//        }
+//        int numLatentStates = 3;
+//        Object[] stateLabels = new Object[numLatentStates];
+//        for (int i = 0; i < stateLabels.length; i++) {
+//            stateLabels[i] = (char) ('A' + i);
+//        }
+//        SubstModel model = new JC(1.0, stateLabels);
+//        TreeInstance ti = tree.getInstance(entryObjects, entryValues);
+//
+//        PhyloBN pbn = PhyloBN.withGDTs(tree, model, 1, false, 42);
+//        GDT gdt = pbn.getMasterGDT();
+//        gdt.setTieVariances(GDT.VARIANCE_TIED_POOLED);
+//        gdt.randomize(entryValues, 42);
+//
+//        pbn.trainEM(entryStrings, new Object[][]{entryValues}, 42);
+//        System.out.println("Learned parameters specified as:");
+//        System.out.println(pbn.getMasterJSON().toString());
+//
+//        List<Map.Entry<Object, GaussianDistrib>> stateDists = new ArrayList<>();
+//        for (Object state : stateLabels) {
+//            Object[] cond = new Object[]{state};
+//            GaussianDistrib dist = (GaussianDistrib) gdt.getDistrib(cond);
+//            stateDists.add(Map.entry(state, dist));
+//        }
+//
+//        stateDists.sort((a, b) -> Double.compare(b.getValue().getMean(), a.getValue().getMean()));
+//        Map<Object, Double> penaltyMap = new LinkedHashMap<>();
+//        for (int i = 0; i < stateDists.size(); i++) {
+//            double penalty = (1 + i);
+//            penaltyMap.put(stateDists.get(i).getKey(), penalty);
+//        }
+//
+//        MaxLhoodJoint mlj = new MaxLhoodJoint(pbn);
+//        mlj.decorate(ti);
+//        Object[][] save = new Object[tree.getSize()][entryObjects.length];
+//        int bpcnt = 0;
+//        for (int bpidx : tree) {
+//            Object d = mlj.getDecoration(bpidx);
+//            if (!entrySet.contains(tree.getLabel(bpidx))) {
+//                if (d != null) {
+//                    save[bpcnt][0] = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
+//                    save[bpcnt][1] = d;
+//                    bpcnt += 1;
+//                }
+//            } else {
+//                double bestLogProb = Double.NEGATIVE_INFINITY;
+//                int bestIndex = -1;
+//                for (int i = 0; i < stateDists.size(); i++) {
+//                    GaussianDistrib stateDist = stateDists.get(i).getValue();
+//                    double logProb = Math.log(stateDist.get(d));
+//                    if (logProb > bestLogProb) {
+//                        bestIndex = i;
+//                        bestLogProb = logProb;
+//                    }
+//                }
+//                Object bestState = stateDists.get(bestIndex).getKey();
+//                save[bpcnt][0] = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
+//                save[bpcnt][1] = bestState;
+//                bpcnt += 1;
+//            }
+//        }
+//
+//        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
+//            for (int bpidx = 0; bpidx < tree.getSize(); bpidx++) {
+//                if (tree.getParent(bpidx) == -1) {
+//                    continue; // ignore root
+//                }
+//
+//                double penalty = Math.log(1.0 + 1.0 / tree.getDistance(bpidx));
+//                Object seqGapState = save[bpidx][1];
+//                double gapOpeningPenalty = penaltyMap.get(seqGapState);
+//                treeNeighbourAlphaPen[colIdx][bpidx] = penalty * gapOpeningPenalty;
+//                String label = (tree.isLeaf(bpidx) ? "" : "N") + tree.getLabel(bpidx);
+//
+//            }
+//        }
+//    }
 
 }
