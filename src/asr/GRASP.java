@@ -850,7 +850,7 @@ public class GRASP {
             case PSP -> Prediction.PredictByParsimony(pogtree);
             case PSML -> Prediction.PredictByMaxLhood(pogtree);
             case SCIP, GUROBI -> Prediction.PredictByMIP(pogtree, aln, INDELS[INDEL_IDX], MODELS[MODEL_IDX],
-                    GRASP.NTHREADS, GRASP.DISTANCE_BASED_MIP);
+                    GRASP.NTHREADS, GRASP.DISTANCE_BASED_MIP, GRASP.VERBOSE, GRASP.MIP_SOLVER_TIME_LIMIT_MINUTES);
             default -> null;
         };
     }

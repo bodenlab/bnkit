@@ -1702,13 +1702,14 @@ public class Prediction {
 //    }
 
     public static Prediction PredictByMIP(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln,
-                                          String solver, String substModelName, int nThreads, boolean useDistances) {
+                                          String solver, String substModelName, int nThreads, boolean useDistances,
+                                          boolean verbose, int timeLimit) {
 
         Map<Object, POGraph> ancestors = new HashMap<>(); // prepare where predictions will go
         int nPos = pogTree.getPositions(); // find the number of indices that the POGs (input and ancestors) can use
         IdxTree tree = pogTree.getTree();  // indexed tree (quick access to branch points, no editing)
 
-        Mip mipSolver = new Mip(pogTree, aln, solver, substModelName, nThreads, useDistances);
+        Mip mipSolver = new Mip(pogTree, aln, solver, substModelName, nThreads, useDistances, verbose, timeLimit);
 
         //bpidx to array of position indices
         HashMap<Integer, Integer[]> ancestorPositionVars =  mipSolver.runMPSolverIndelInference();

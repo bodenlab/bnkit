@@ -2,9 +2,6 @@ package asr;
 
 import bn.ctmc.*;
 import bn.ctmc.matrix.*;
-import bn.node.GDT;
-import bn.prob.GaussianDistrib;
-import com.google.ortools.Loader;
 import com.google.ortools.linearsolver.MPConstraint;
 import com.google.ortools.linearsolver.MPObjective;
 import dat.EnumSeq;
@@ -17,10 +14,7 @@ import java.util.concurrent.TimeUnit;
 import com.google.ortools.linearsolver.MPVariable;
 import com.google.ortools.linearsolver.MPSolver;
 import dat.pog.POGTree;
-import dat.pog.POGraph;
-import stats.RateModel;
-import stats.ZeroInflatedGamma;
-import util.Binner;
+import util.CachedOrToolsLoader;
 
 public class Mip {
 
@@ -39,7 +33,6 @@ public class Mip {
 
     private final HashMap<Integer, Integer[]> extantBinarySeqs;
     private final POAGraph alnPog;
-    private final POGTree pogTree;
     private final int nPos;
     private final IdxTree tree;
     private final EnumSeq.Alignment<Enumerable> aln;
@@ -50,7 +43,6 @@ public class Mip {
     boolean useBranchLengths;
     private MPSolver solver;
     private final Set<Integer> nodesToSkip = new HashSet<>();
-    private final Set<Integer> nodesConnectedToPreviousNode = new HashSet<>();
     private final int[] nodeWeights;
     private HashMap<Integer, MPVariable[]> ancestorPositionVars;
     private MPObjective objective;
@@ -58,20 +50,19 @@ public class Mip {
     private final HashMap<DiffKey, MPVariable> diff = new HashMap<>();
     private final int virtualEndIdx;
     private final HashSet<Integer> deadNodes;
-    private final HashSet<Integer> gapFreeCols;
     HashMap<Integer, Set<Integer>> nodesForcedToZero;
     HashMap<Integer, Integer> insertionPoints;
     HashMap<Integer, HashMap<Integer, HashMap<Integer, Double>>> weightedAncestralPogs;
-    private HashMap<Integer, Double> objD = new HashMap<>();   // Weight * RATIO * diff
-    private HashMap<Integer, Double> objP = new HashMap<>();   // gap-opening penalty * pen
-    private HashMap<Integer, Double> objE = new HashMap<>();   // BETA * edge cost * edge
-    private HashMap<Integer, int[]> siteConst = new HashMap<>();
-
+    private final HashMap<Integer, Double> objD;   // Weight * RATIO * diff
+    private final HashMap<Integer, Double> objP;   // gap-opening penalty * pen
+    private final HashMap<Integer, Double> objE;   // BETA * edge cost * edge
+    private final HashMap<Integer, int[]> siteConst;
+    private boolean verbose = false;
+    private int timeLimit = 60 * 60 * 1000; // default time limit in milliseconds (1 hour)
 
     public Mip(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln, String solverName, String substModelName,
-               int nThreads, boolean useBranchLengths) {
+               int nThreads, boolean useBranchLengths, boolean verbose, int timeLimit) {
 
-        this.pogTree = pogTree;
         this.tree = pogTree.getTree();
         this.extantBinarySeqs = createBinarySeqMap(aln, tree);
         this.alnPog = new POAGraph(aln);
@@ -86,15 +77,442 @@ public class Mip {
         this.substModelName = substModelName;
         this.useBranchLengths = useBranchLengths;
         this.nodeWeights = new int[nPos];
-        this.virtualEndIdx = nPos;
         Arrays.fill(this.nodeWeights, 1);
+        this.virtualEndIdx = nPos;
         this.deadNodes = this.identifyGapOnlyColumns();
-        this.gapFreeCols = this.identifyGapFreeColumns();
         this.identifyNodesToSkip();
         this.nodesForcedToZero = findNodesSetToZero();
         this.insertionPoints = findInsertionPoints();
         this.weightedAncestralPogs = kernelAncestorPogs();
-        this.createTreeNeighbourAlphaPen();
+        this.treeNeighbourAlphaPen = calcLogDistPenalties();
+        this.verbose = verbose;
+        this.timeLimit = timeLimit;
+    }
+
+    /**
+     * Run the MIP solver for indel inference and return the ancestral sequences.
+     * @return A HashMap where the key is the ancestor index and the value is an array of integers
+     * representing the inferred ancestral sequence.
+     */
+    public HashMap<Integer, Integer[]> runMPSolverIndelInference() {
+
+        if (verbose) {
+            System.out.println("Loading native libraries for Google-OR Tools..." + "\n");
+        }
+
+        //Loader.loadNativeLibraries(); // link to Google-OR Tools
+        CachedOrToolsLoader.loadNativeLibraries();
+        this.solver = MPSolver.createSolver(solverName);
+
+        if (this.solver == null) {
+            GRASP.usage(6, "Could not create MIP solver with " + solverName);
+        }
+
+        objective = solver.objective();
+
+        if (!this.deadNodes.isEmpty()) {
+            System.out.println("WARNING: input alignment has columns with only gap characters." + "\n");
+        }
+
+        if (verbose) {
+            System.out.println("Constructing MIP indel model using " + solverName + "..." + "\n");
+        }
+        createAncestralPositionVariables();
+        createEdgeVariables();
+        addPenaltyConstraints();
+        objective.setMinimization();
+
+        if (verbose) {
+            solver.enableOutput();
+        }
+
+        int actualThreadsUsed = this.nThreads;
+        if (solverName.equalsIgnoreCase("SCIP")) {
+            // SCIP creates concurrent solvers - there appears to be a bug where other workers
+            // are not terminated when a solution is found.
+            if (verbose) System.out.println("SCIP solver chosen - using single thread for solving." + "\n");
+            solver.setSolverSpecificParametersAsString("lp/initalgorithm = d");
+            solver.setNumThreads(1);
+            actualThreadsUsed = 1;
+        } else if (solverName.equalsIgnoreCase("Gurobi")) {
+            if (verbose) System.out.println("Gurobi solver chosen." + "\n");
+            solver.setSolverSpecificParametersAsString("Presolve=-1,FeasibilityTol=1e-06, IntFeasTol=1e-05, OptimalityTol=1e-06, Method=1, DegenMoves=0, Threads=" + this.nThreads);
+            //solver.setSolverSpecificParametersAsString("Presolve=-1,Threads=" + this.nThreads);
+        }
+
+        if (verbose) {
+            System.out.println(solverName + "(" + solver.solverVersion().strip() + ") model build complete. Starting solver with " + actualThreadsUsed + (actualThreadsUsed == 1 ? " thread..." : " threads..." + "\n"));
+        }
+
+        solver.setTimeLimit((long) timeLimit * 60 * 1000); // convert to milliseconds
+
+        MPSolver.ResultStatus resultStatus = solver.solve();
+
+        if (resultStatus == MPSolver.ResultStatus.OPTIMAL) {
+            if (verbose) {
+                System.out.println("Optimal solution found");
+                System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
+                        TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
+                printObjectiveComponents();
+            }
+        } else if (resultStatus == MPSolver.ResultStatus.FEASIBLE) {
+            if (verbose) {
+                System.out.println("Feasible solution found");
+                System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
+                        TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
+                printObjectiveComponents();
+            }
+        } else if (resultStatus == MPSolver.ResultStatus.INFEASIBLE) {
+            System.err.println("Indel model is infeasible given the input alignment.");
+            return null;
+        } else if (resultStatus == MPSolver.ResultStatus.NOT_SOLVED) {
+            System.err.println("No solution found or a solution could not be identified with the given time limit.");
+            return null;
+        }
+
+        return extractSolutionMPSolver(ancestorPositionVars);
+    }
+
+    /**
+     * Create integer position variables for ancestor sequences bounded between 0 and 1. These represent the
+     * actual sequence positions for each ancestor in the tree.
+     */
+    private void createAncestralPositionVariables() {
+
+        HashMap<Integer, MPVariable[]> ancestorSeqVars = new HashMap<>();
+        for (int ancestorIdx : tree.getAncestors()) {
+            MPVariable[] seqVars = new MPVariable[nPos];
+            ancestorSeqVars.put(ancestorIdx, seqVars);
+        }
+
+        this.ancestorPositionVars = ancestorSeqVars;
+    }
+
+    /**
+     * Create edge variables for the MIP model. These variables represent the edges in the ancestral POGs and
+     * are used to enforce constraints related to the presence or absence of sequence positions in ancestor sequences.
+     */
+    private void createEdgeVariables() {
+
+        final double INF = Double.POSITIVE_INFINITY;
+        // bypass map: for each node in the global POG, which edges bypass it
+        HashMap<Integer, List<EdgeKey>> bypassMapByNode = computeBypassMap();
+
+        // ---- site variables --------------------------------------------------------------
+        for (int ancestorIdx : tree.getAncestors()) {
+
+            // the actual decision variables for the ancestor sequence positions
+            MPVariable[] seqVars = new MPVariable[alnPog.maxsize()];
+            // the constant values for the ancestor sequence positions, -1 if a decision variable,
+            // 0 if forced absent, 1 if forced present
+            int[] consts = new int[seqVars.length];
+            this.ancestorPositionVars.put(ancestorIdx, seqVars);
+            this.siteConst.put(ancestorIdx, consts);
+
+            for (int nodeIdx = 0; nodeIdx < seqVars.length; nodeIdx++) {
+
+                // skip this node (i.e., use the previous node's state)
+                if (this.nodesToSkip.contains(nodeIdx)) {
+                    seqVars[nodeIdx] = seqVars[nodeIdx - 1];
+                    consts[nodeIdx] = consts[nodeIdx - 1];
+                    continue;
+                }
+
+                // all-gap column: constant 0
+                if (this.deadNodes.contains(nodeIdx)) {
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setUb(0);
+                    consts[nodeIdx] = 0;
+                    continue;
+                }
+
+                // grab all the edges that bypass this node in the ancestor's POG,
+                List<EdgeKey> bypassing = bypassMapByNode.get(nodeIdx);
+                // The set of nodes that are forced to be absent, this is based on the most parsimonious insertion point
+                // which is the MRCA of all leaves that have a non-gap character at this site.
+                // If the ancestor is outside of the insertion subtree, then it is forced to be absent.
+                Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
+
+
+                // Is this site forced absent for this ancestor?
+                if (forced != null && forced.contains(ancestorIdx)) {
+                    if (bypassing.isEmpty()) {
+                        throw new IllegalStateException("Ancestor " + ancestorIdx + " site " + nodeIdx
+                                + " is forced absent but no edge bypasses it");
+                    }
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setUb(0);
+                    consts[nodeIdx] = 0;
+                    continue;
+                }
+
+                // if there are no bypassing edges, then this site must be present for this ancestor
+                if (bypassing.isEmpty()) {
+                    seqVars[nodeIdx] = solver.makeBoolVar("");
+                    seqVars[nodeIdx].setLb(1);
+                    consts[nodeIdx] = 1;
+                    continue;
+                }
+
+                // Otherwise, we have a bypassing edge, so we need to create a constraint that ensures that either
+                // the site is present or one of the bypassing edges is used.
+                // site + sum(bypassing edges) == 1
+                consts[nodeIdx] = -1;
+                seqVars[nodeIdx] = solver.makeBoolVar("");
+                // each variable has a matching coefficient
+                MPVariable[] vars = new MPVariable[bypassing.size() + 1];
+                double[] coefs = new double[vars.length];
+                vars[0] = seqVars[nodeIdx];
+                coefs[0] = 1;
+                int n = 1;
+                for (EdgeKey key : bypassing) {
+                    EdgeKey edgeKey = new EdgeKey(key.from(), key.to(), ancestorIdx);
+                    MPVariable e = this.edges.get(edgeKey);
+                    if (e == null) {
+                        e = solver.makeBoolVar("");
+                        this.edges.put(edgeKey, e);
+                    }
+                    vars[n] = e;
+                    coefs[n] = 1;
+                    n++;
+                }
+                addRow(1, 1, vars, coefs);
+            }
+        }
+
+        // ---- single insertion (Dollo): child <= parent; a carrier leaf forces its parent present ----
+        for (int ancestorIdx : tree.getAncestors()) {
+            MPVariable[] parentVars = this.ancestorPositionVars.get(ancestorIdx);
+            for (int childIdx : tree.getChildren(ancestorIdx)) {
+                for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
+
+                    // don't consider nodes that are skipped or dead, since they are not part of the optimization
+                    if (this.nodesToSkip.contains(nodeIdx) || this.deadNodes.contains(nodeIdx)) continue;
+
+                    Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
+                    // if the ancestor site is forced absent, then we don't need to add a constraint for this child
+                    if (forced != null && forced.contains(ancestorIdx)) continue;
+
+                    MPVariable parent = parentVars[nodeIdx];
+
+                    if (tree.isLeaf(childIdx)) {
+                        // Extants are input data, parent site must be present if we're inside the insertion
+                        // subtree and the leaf has a non-gap character at this site.
+                        if (this.extantBinarySeqs.get(childIdx)[nodeIdx] == NON_GAP) {
+                            parent.setLb(1);
+                        }
+                        continue;
+                    }
+
+                    // child forced absent
+                    if (forced != null && forced.contains(childIdx)) continue;
+
+                    // any case where the consts are >= 0 implies there is no decision variable for this site,
+                    // so we don't need to add a constraint
+                    int pc = this.siteConst.get(ancestorIdx)[nodeIdx];
+                    int cc = this.siteConst.get(childIdx)[nodeIdx];
+                    if (pc == 1 || cc == 0) continue;
+                    if (pc >= 0 && cc >= 0) continue;
+
+                    // constraint: child <= parent ; if child is present, parent must be present
+                    MPVariable child = this.ancestorPositionVars.get(childIdx)[nodeIdx];
+                    addRow(Double.NEGATIVE_INFINITY, 0, new MPVariable[]{child, parent}, new double[]{1, -1});
+                }
+            }
+        }
+
+        // ---- edge costs: BETA * (w - best) per edge used -------------------------------------
+        for (int ancestorIdx : tree.getAncestors()) {
+
+            // the weighted ancestral POG for this ancestor
+            HashMap<Integer, HashMap<Integer, Double>> pog = this.weightedAncestralPogs.get(ancestorIdx);
+            MPVariable[] seq = this.ancestorPositionVars.get(ancestorIdx);
+
+            for (Map.Entry<Integer, HashMap<Integer, Double>> e : pog.entrySet()) {
+                int from = e.getKey();
+                HashMap<Integer, Double> values = e.getValue();
+                if (values.isEmpty()) continue;
+
+                double min = Double.POSITIVE_INFINITY;
+                for (double weight : values.values()) {
+                    // The weighted -ln p(site b| site a)
+                    // The minimum weight is the best edge for this site, so we subtract it from all edges
+                    // to make the best edge cost 0
+                    min = Math.min(min, weight);
+                }
+
+                for (Map.Entry<Integer, Double> f : values.entrySet()) {
+                    int to = f.getKey();
+                    double cost = f.getValue() - min;
+                    if (cost == 0) continue;
+
+                    double weighted = BETA * cost;
+                    EdgeKey edgeKey = new EdgeKey(from, to, ancestorIdx);
+
+                    // adjacent, or only jumps over dead sites
+                    boolean adjacent = true;
+                    for (int p = from + 1; p < to; p++) {
+                        if (!this.deadNodes.contains(p)) {
+                            adjacent = false;
+                            break;
+                        }
+                    }
+
+                    if (adjacent) {
+                        if (this.nodesToSkip.contains(to)) continue;       // inside a skipped block
+
+                        // need to create a variable to represent this edge,
+                        // and a constraint to ensure that it is only used if both sites are present
+                        MPVariable edge = solver.makeBoolVar("");
+                        this.edges.put(edgeKey, edge);
+
+                        // edge >= seq[from] + seq[to] - 1 ; virtual start/end count as the constant 1
+                        double lb = -1;
+                        MPConstraint row = solver.makeConstraint(0, INF);
+                        row.setCoefficient(edge, 1);
+                        if (from < 0) {
+                            // virtual start which is always present i.e. a value of 1
+                            lb += 1;
+                        } else {
+                            // make sure we add any coefficients already present for seq[from]
+                            row.setCoefficient(seq[from], row.getCoefficient(seq[from]) - 1);
+                        }
+
+                        if (to >= nPos) {
+                            lb += 1;
+                        }
+                        else {
+                            row.setCoefficient(seq[to], row.getCoefficient(seq[to]) - 1);
+                        }
+                        row.setLb(lb);
+
+                        addTerm(objE, edge, weighted);
+                    } else {
+                        // Simply add the cost of this edge to the objective function
+                        // if it is active it's weight will be added to the objective.
+                        MPVariable edge = this.edges.get(edgeKey);         // bypass edge: already created above
+                        if (edge != null) addTerm(objE, edge, weighted);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Add penalty constraints to the MIP model. These constraints enforce the relationship between
+     * the difference variables, gap-opening variables, and the ancestor position variables for each
+     * ancestor-child pair in the tree.
+     */
+    private void addPenaltyConstraints() {
+
+        final double INF = Double.POSITIVE_INFINITY;
+        final double NINF = Double.NEGATIVE_INFINITY;
+
+        // k=parent, l=child, d=difference, pen=gap-opening penalty
+        for (int anc : tree.getAncestors()) {
+            MPVariable[] k = ancestorPositionVars.get(anc);
+            int[] kc = siteConst.get(anc);
+
+            for (int child : tree.getChildren(anc)) {
+
+                boolean leaf = tree.isLeaf(child);
+                // child can be a leaf or an ancestor, so need to use actual integer values or decision variables
+                Integer[] x = leaf ? extantBinarySeqs.get(child) : null;
+                MPVariable[] l = leaf ? null : ancestorPositionVars.get(child);
+                int[] lc = leaf ? null : siteConst.get(child);
+
+                // ---------------- difference and penalty variables ----------------
+                MPVariable[] d = new MPVariable[nPos];
+                MPVariable[] pen = new MPVariable[nPos];
+
+                for (int pos = 0; pos < nPos; pos++) {
+
+                    // skip all gap columns
+                    if (deadNodes.contains(pos)) continue;
+
+                    // assign the difference penalty to previous node for skipped nodes
+                    if (nodesToSkip.contains(pos)) {             // merged block: shares the head's diff
+                        d[pos] = d[pos - 1];
+                        continue;
+                    }
+
+                    // if this site is always present, this applies to every ancestor and child, so no penalty is incurred
+                    if (kc[pos] == 1) continue;
+                    // If there are no decision variables and the parent and child are both constant and equal, then no penalty is incurred
+                    if (!leaf && kc[pos] >= 0 && kc[pos] == lc[pos]) continue;   // both constant and equal
+
+                    // ---------------- difference variable ----------------
+                    if (leaf) {
+                        if (x[pos] == NON_GAP) {                 // diff = 1 - k
+                            d[pos] = solver.makeBoolVar("");
+                            addRow(1, 1, new MPVariable[]{d[pos], k[pos]}, new double[]{1, 1});
+                        } else {
+                            // diff = k
+                            d[pos] = k[pos];
+                        }
+                    } else {
+                        // this is just the absolute difference between the parent and child
+                        d[pos] = solver.makeBoolVar("");
+                        MPVariable[] v = {d[pos], k[pos], l[pos]};
+                        addRow(NINF, 0, v, new double[]{1, -1, -1}).setIsLazy(true);   // d <= k + l
+                        addRow(0, INF,  v, new double[]{1, -1,  1});                   // d >= k - l
+                        addRow(0, INF,  v, new double[]{1,  1, -1});                   // d >= l - k
+                        addRow(NINF, 2, v, new double[]{1,  1,  1}).setIsLazy(true);   // d <= 2 - k - l
+                    }
+
+                    // ---------------- gap-opening variable ----------------
+                    if (pos == 0) {
+                        // first position is trivially the same as the difference variable, since
+                        // there is no previous position to compare to
+                        pen[pos] = d[pos];
+                    } else {
+                        int prev = pos - 1;
+                        if (leaf) {
+                            boolean xp = x[prev] == NON_GAP;
+                            boolean xc = x[pos] == NON_GAP;
+                            if (xp && !xc) {
+                                // (1,0): pen = k[pos]
+                                pen[pos] = k[pos];
+                            } else if (!xp && xc) {
+                                // (0,1): pen = 1 - k[pos]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(1, 1, new MPVariable[]{pen[pos], k[pos]}, new double[]{1, 1});
+                            } else if (xp) {
+                                // (1,1): pen >= k[prev] - k[pos]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(0, INF, new MPVariable[]{pen[pos], k[prev], k[pos]}, new double[]{1, -1, 1});
+                            } else {
+                                // (0,0): pen >= k[pos] - k[prev]
+                                pen[pos] = solver.makeBoolVar("");
+                                addRow(0, INF, new MPVariable[]{pen[pos], k[pos], k[prev]}, new double[]{1, -1, 1});
+                            }
+                        } else {
+                            // ancestral cases
+                            pen[pos] = solver.makeBoolVar("");
+
+                            // pen >= diff[pos] - diff[prev]   (diff[prev] == null means constant 0)
+                            if (d[prev] != null) {
+                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos], d[prev]}, new double[]{1, -1, 1});
+                            } else {
+                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos]}, new double[]{1, -1});
+                            }
+
+                            // capture the case where the gap opening pattern switches.
+                            // pen >= l[prev] + (1-k[prev]) + (1-l[pos]) + k[pos] - 3
+                            addRow(-1, INF, new MPVariable[]{pen[pos], l[prev], k[prev], l[pos], k[pos]},
+                                    new double[]{1, -1, 1, 1, -1});
+                            // pen >= l[pos] + (1-k[pos]) + (1-l[prev]) + k[prev] - 3
+                            addRow(-1, INF, new MPVariable[]{pen[pos], l[pos], k[pos], l[prev], k[prev]},
+                                    new double[]{1, -1, 1, 1, -1});
+                        }
+                    }
+
+                    // ---------------- objective components ----------------
+                    addTerm(objD, d[pos],   nodeWeights[pos] * RATIO);
+                    addTerm(objP, pen[pos], treeNeighbourAlphaPen[pos][child]);
+                }
+            }
+        }
     }
 
     /** objective += coef * v, remembering which component the term belongs to. */
@@ -115,10 +533,17 @@ public class Mip {
 
     private void printObjectiveComponents() {
         double d = componentValue(objD), p = componentValue(objP), e = componentValue(objE);
-        System.out.printf("Objective components: diff=%.6f  gapOpen=%.6f  edge=%.6f solver: %.6f%n",
+        System.out.printf("Objective components: diff=%.6f  gapOpen=%.6f  edge=%.6f Solver objective: %.6f%n \n",
                 d, p, e, objective.value());
     }
 
+    /**
+     * Compute the value of a component of the objective function by summing the products of the
+     * coefficients and the solution values of the corresponding variables.
+     * @param component A HashMap where the key is the variable index and the value is the
+     *                  coefficient for that variable in the component.
+     * @return The computed value of the component in the objective function.
+     */
     private double componentValue(HashMap<Integer, Double> component) {
         double s = 0;
         for (Map.Entry<Integer, Double> e : component.entrySet()) {
@@ -145,35 +570,17 @@ public class Mip {
     }
 
     /**
-     * Identify columns in the alignment that have no gap characters.
-     * @return A set of indices representing the gap-free columns in the alignment.
+     * Identify nodes in the alignment POG that can be skipped in the MIP model.
      */
-    private HashSet<Integer> identifyGapFreeColumns() {
-
-        HashSet<Integer> gapFreeColumns = new HashSet<>();
-        for (int i = 0; i < nPos; i++) {
-            if (aln.getOccupancy(i) == aln.getHeight()) {
-                gapFreeColumns.add(i);
-            }
-        }
-
-        return gapFreeColumns;
-    }
-
     private void identifyNodesToSkip() {
         for (int nodeIdx = 0; nodeIdx < nPos - 1; nodeIdx++) {
             if (this.deadNodes.contains(nodeIdx)) continue;
 
             int[] fwd = getForwardEdges(nodeIdx);
+            // if the node has a single forward edge to the next node and that next node has a single
+            // backward edge from this node, then we can skip the next node in the MIP model.
             if (fwd.length == 1 && fwd[0] == nodeIdx + 1 && getBackwardEdges(nodeIdx + 1).length == 1) {
                 this.nodesToSkip.add(nodeIdx + 1);
-            } else {
-                for (int f : fwd) {
-                    if (f == nodeIdx + 1) {
-                        this.nodesConnectedToPreviousNode.add(nodeIdx + 1);
-                        break;
-                    }
-                }
             }
         }
 
@@ -288,7 +695,7 @@ public class Mip {
             tau = params[0];
             alpha = params[1];
         }
-        if (GRASP.VERBOSE) {
+        if (verbose) {
             System.out.println("Kernel parameters: tau=" + tau + ", alpha=" + alpha + "\n");
         }
 
@@ -534,34 +941,10 @@ public class Mip {
         return edges;
     }
 
-    /**
-     * Create a matrix of gap opening penalties for each column in the alignment and each node in the tree.
-     */
-    private void createTreeNeighbourAlphaPen() {
-        this.treeNeighbourAlphaPen = new double[this.aln.getWidth()][this.tree.getSize()];
-        calcLogDistPenalties();
 
+    private double[][] calcLogDistPenalties() {
 
-//        if (useBranchLengths) {
-//            if (GRASP.SEQ_RATES) {
-//                calcSeqRates();
-//            } else if (GRASP.COL_RATES) {
-//                calcColRates();
-//            } else {
-//                calcLogDistPenalties();
-//            }
-//        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-//            Arrays.fill(treeNeighbourAlphaPen[colIdx], DEFAULT_GAP_PENALTY);
-//        }
-    }
-
-
-
-
-
-
-    void calcLogDistPenalties() {
-
+        double[][] treeNeighbourAlphaPen = new double[this.aln.getWidth()][this.tree.getSize()];
         double[] sorted = Arrays.stream(tree.getValidDistances()).sorted().toArray();
         double[] penLogSorted = new double[sorted.length];
         for (int i = 0; i < sorted.length; i++) {
@@ -597,98 +980,11 @@ public class Mip {
                 treeNeighbourAlphaPen[colIdx][bpidx] = penalty / medianBranchLength;
             }
         }
+
+        return treeNeighbourAlphaPen;
     }
 
-    public static void printAncestralIndels(IdxTree tree, HashMap<Integer, Integer[]> ancestorPositionVars) {
 
-        for (int ancestralIdx : tree.getAncestors()) {
-            Integer[] nodePosVar = ancestorPositionVars.get(ancestralIdx);
-            StringBuilder sb = new StringBuilder();
-            sb.append(">N").append(tree.getLabel(ancestralIdx)).append("\n");
-            for (Integer integer : nodePosVar) {
-                sb.append(integer);
-            }
-            System.out.println(sb);
-        }
-
-    }
-
-    public HashMap<Integer, Integer[]> runMPSolverIndelInference() {
-
-
-        if (GRASP.VERBOSE) {
-            System.out.println("Loading native libraries for Google-OR Tools..." + "\n");
-        }
-
-        Loader.loadNativeLibraries(); // link to Google-OR Tools
-        this.solver = MPSolver.createSolver(solverName);
-
-        if (this.solver == null) {
-            GRASP.usage(6, "Could not create MIP solver with " + solverName);
-        }
-
-        objective = solver.objective();
-
-        if (!this.deadNodes.isEmpty()) {
-            System.out.println("WARNING: input alignment has columns with only gap characters." + "\n");
-        }
-
-        if (GRASP.VERBOSE) {
-            System.out.println("Constructing MIP indel model using " + solverName + "..." + "\n");
-        }
-        createAncestralPositionVariables();
-        createEdgeVariables();
-        addPenaltyConstraints();
-        objective.setMinimization();
-
-        if (GRASP.VERBOSE) {
-            solver.enableOutput();
-        }
-
-        int actualThreadsUsed = this.nThreads;
-        if (solverName.equalsIgnoreCase("SCIP")) {
-            // SCIP creates concurrent solvers - appears to be a bug where other workers
-            // are not terminated when a solution is found.
-            System.out.println("SCIP solver chosen - using single thread for solving." + "\n");
-            solver.setSolverSpecificParametersAsString("lp/initalgorithm = d");
-            solver.setNumThreads(1);
-            actualThreadsUsed = 1;
-        } else if (solverName.equalsIgnoreCase("Gurobi")) {
-            solver.setSolverSpecificParametersAsString("Presolve=-1,FeasibilityTol=1e-06, IntFeasTol=1e-05, OptimalityTol=1e-06, Method=1, DegenMoves=0, Threads=" + this.nThreads);
-            //solver.setSolverSpecificParametersAsString("Presolve=-1,Threads=" + this.nThreads);
-        }
-
-        if (GRASP.VERBOSE) {
-            System.out.println(solverName + "(" + solver.solverVersion().strip() + ") model build complete. Starting solver with " + actualThreadsUsed + (actualThreadsUsed == 1 ? " thread..." : " threads..." + "\n"));
-        }
-
-        solver.setTimeLimit((long) GRASP.MIP_SOLVER_TIME_LIMIT_MINUTES * 60 * 1000); // convert to milliseconds
-
-        MPSolver.ResultStatus resultStatus = solver.solve();
-
-        if (resultStatus == MPSolver.ResultStatus.OPTIMAL) {
-            System.out.println("\nOptimal solution found");
-            System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
-                    TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
-            printObjectiveComponents();
-
-        } else if (resultStatus == MPSolver.ResultStatus.FEASIBLE) {
-
-            System.out.println("Feasible solution found");
-            System.out.printf("Indel solution found in %d min, %d sec%n", TimeUnit.MILLISECONDS.toMinutes(solver.wallTime()),
-                    TimeUnit.MILLISECONDS.toSeconds(solver.wallTime()) - TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(solver.wallTime())));
-            printObjectiveComponents();
-
-        } else if (resultStatus == MPSolver.ResultStatus.INFEASIBLE) {
-            System.err.println("Indel model is infeasible given the input alignment.");
-            return null;
-        } else if (resultStatus == MPSolver.ResultStatus.NOT_SOLVED) {
-            System.err.println("No solution found or a solution could not be identified with the given time limit.");
-            return null;
-        }
-
-        return extractSolutionMPSolver(ancestorPositionVars);
-    }
 
     private static HashMap<Integer, Integer[]> extractSolutionMPSolver(HashMap<Integer, MPVariable[]> ancestorPositionVars) {
 
@@ -740,21 +1036,6 @@ public class Mip {
             default -> throw new IllegalArgumentException("Unrecognized gap substitution model: " + substModelName);
         }
         return gapModel;
-    }
-
-    /**
-     * Create integer position variables for ancestor sequences bounded between 0 and 1. These represent the
-     * actual sequence positions for each ancestor in the tree.
-     */
-    private void createAncestralPositionVariables() {
-
-        HashMap<Integer, MPVariable[]> ancestorSeqVars = new HashMap<>();
-        for (int ancestorIdx : tree.getAncestors()) {
-            MPVariable[] seqVars = new MPVariable[nPos];
-            ancestorSeqVars.put(ancestorIdx, seqVars);
-        }
-
-        this.ancestorPositionVars = ancestorSeqVars;
     }
 
     private HashMap<Integer, Set<Integer>> findNodesSetToZero() {
@@ -821,163 +1102,7 @@ public class Mip {
         return out;
     }
 
-    private void createEdgeVariables() {
 
-        final double INF = Double.POSITIVE_INFINITY;
-        HashMap<Integer, List<EdgeKey>> bypassMapByNode = computeBypassMap();
-
-        // ---- site variables --------------------------------------------------------------
-        for (int ancestorIdx : tree.getAncestors()) {
-
-            MPVariable[] seqVars = new MPVariable[alnPog.maxsize()];
-            int[] consts = new int[seqVars.length];
-            this.ancestorPositionVars.put(ancestorIdx, seqVars);
-            this.siteConst.put(ancestorIdx, consts);
-
-            for (int nodeIdx = 0; nodeIdx < seqVars.length; nodeIdx++) {
-
-                if (this.nodesToSkip.contains(nodeIdx)) {            // shares the previous site's state
-                    seqVars[nodeIdx] = seqVars[nodeIdx - 1];
-                    consts[nodeIdx] = consts[nodeIdx - 1];
-                    continue;
-                }
-
-                if (this.deadNodes.contains(nodeIdx)) {              // all-gap column: constant 0
-                    seqVars[nodeIdx] = solver.makeBoolVar("");
-                    seqVars[nodeIdx].setUb(0);
-                    consts[nodeIdx] = 0;
-                    continue;
-                }
-
-                List<EdgeKey> bypassing = bypassMapByNode.get(nodeIdx);
-                Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
-
-                if (forced != null && forced.contains(ancestorIdx)) {   // outside the insertion subtree: constant 0
-                    if (bypassing.isEmpty()) {
-                        throw new IllegalStateException("Ancestor " + ancestorIdx + " site " + nodeIdx
-                                + " is forced absent but no edge bypasses it");
-                    }
-                    seqVars[nodeIdx] = solver.makeBoolVar("");
-                    seqVars[nodeIdx].setUb(0);
-                    consts[nodeIdx] = 0;
-                    continue;
-                }
-
-                if (bypassing.isEmpty()) {                            // always present: constant 1
-                    seqVars[nodeIdx] = solver.makeBoolVar("");
-                    seqVars[nodeIdx].setLb(1);
-                    consts[nodeIdx] = 1;
-                    continue;
-                }
-
-                // site + sum(bypassing edges) = 1
-                consts[nodeIdx] = -1;
-                seqVars[nodeIdx] = solver.makeBoolVar("");
-                MPVariable[] vars = new MPVariable[bypassing.size() + 1];
-                double[] coefs = new double[vars.length];
-                vars[0] = seqVars[nodeIdx];
-                coefs[0] = 1;
-                int n = 1;
-                for (EdgeKey key : bypassing) {
-                    EdgeKey edgeKey = new EdgeKey(key.from(), key.to(), ancestorIdx);
-                    MPVariable e = this.edges.get(edgeKey);
-                    if (e == null) {
-                        e = solver.makeBoolVar("");
-                        this.edges.put(edgeKey, e);
-                    }
-                    vars[n] = e;
-                    coefs[n] = 1;
-                    n++;
-                }
-                addRow(1, 1, vars, coefs);
-            }
-        }
-
-        // ---- single insertion (Dollo): child <= parent; a carrier leaf forces its parent present ----
-        for (int ancestorIdx : tree.getAncestors()) {
-            MPVariable[] parentVars = this.ancestorPositionVars.get(ancestorIdx);
-            for (int childIdx : tree.getChildren(ancestorIdx)) {
-                for (int nodeIdx = 0; nodeIdx < alnPog.maxsize(); nodeIdx++) {
-
-                    if (this.nodesToSkip.contains(nodeIdx) || this.deadNodes.contains(nodeIdx)) continue;
-
-                    Set<Integer> forced = this.nodesForcedToZero.get(nodeIdx);
-                    if (forced != null && forced.contains(ancestorIdx)) continue;   // insertion branch
-
-                    MPVariable parent = parentVars[nodeIdx];
-
-                    if (tree.isLeaf(childIdx)) {
-                        if (this.extantBinarySeqs.get(childIdx)[nodeIdx] == NON_GAP) {
-                            parent.setLb(1);
-                        }
-                        continue;
-                    }
-
-                    if (forced != null && forced.contains(childIdx)) continue;      // child forced absent
-
-                    int pc = this.siteConst.get(ancestorIdx)[nodeIdx];
-                    int cc = this.siteConst.get(childIdx)[nodeIdx];
-                    if (pc == 1 || cc == 0) continue;                               // trivially satisfied
-                    if (pc >= 0 && cc >= 0) continue;
-
-                    MPVariable child = this.ancestorPositionVars.get(childIdx)[nodeIdx];
-                    addRow(Double.NEGATIVE_INFINITY, 0, new MPVariable[]{child, parent}, new double[]{1, -1});
-                }
-            }
-        }
-
-        // ---- edge costs: BETA * (w - best) per edge used -------------------------------------
-        for (int ancestorIdx : tree.getAncestors()) {
-
-            HashMap<Integer, HashMap<Integer, Double>> pog = this.weightedAncestralPogs.get(ancestorIdx);
-            MPVariable[] seq = this.ancestorPositionVars.get(ancestorIdx);
-
-            for (Map.Entry<Integer, HashMap<Integer, Double>> e : pog.entrySet()) {
-                int from = e.getKey();
-                HashMap<Integer, Double> values = e.getValue();
-                if (values.isEmpty()) continue;
-
-                double min = Double.POSITIVE_INFINITY;
-                for (double weight : values.values()) min = Math.min(min, weight);
-
-                for (Map.Entry<Integer, Double> f : values.entrySet()) {
-                    int to = f.getKey();
-                    double cost = f.getValue() - min;
-                    if (cost == 0) continue;
-
-                    double weighted = BETA * cost;
-                    EdgeKey edgeKey = new EdgeKey(from, to, ancestorIdx);
-
-                    boolean adjacent = true;                       // adjacent, or only jumps over dead sites
-                    for (int p = from + 1; p < to; p++) {
-                        if (!this.deadNodes.contains(p)) { adjacent = false; break; }
-                    }
-
-                    if (adjacent) {
-                        if (this.nodesToSkip.contains(to)) continue;       // inside a skipped block
-
-                        MPVariable edge = solver.makeBoolVar("");
-                        this.edges.put(edgeKey, edge);
-
-                        // edge >= seq[from] + seq[to] - 1 ; virtual start/end count as the constant 1
-                        double lb = -1;
-                        MPConstraint row = solver.makeConstraint(0, INF);
-                        row.setCoefficient(edge, 1);
-                        if (from < 0) lb += 1;
-                        else row.setCoefficient(seq[from], row.getCoefficient(seq[from]) - 1);
-                        if (to >= nPos) lb += 1;
-                        else row.setCoefficient(seq[to], row.getCoefficient(seq[to]) - 1);
-                        row.setLb(lb);
-
-                        addTerm(objE, edge, weighted);
-                    } else {
-                        MPVariable edge = this.edges.get(edgeKey);         // bypass edge: already created above
-                        if (edge != null) addTerm(objE, edge, weighted);
-                    }
-                }
-            }
-        }
-    }
 
     /** intermediate site -> the edges (from, to) that jump over it (ancestor index is a placeholder). */
     private HashMap<Integer, List<EdgeKey>> computeBypassMap() {
@@ -1033,106 +1158,6 @@ public class Mip {
 
         return backwardEdges;
 
-    }
-
-    /**
-    *  - dead columns, and sites that are always present, contribute nothing (diff = 0, pen = 0)
-    *  - the previous column is literally pos - 1 (a dead column there is a constant 0 on both sides)
-     *  *  - Dobj += Weight * RATIO * diff ;  Pobj += openingPenalty(branch) * pen
-    */
-    private void addPenaltyConstraints() {
-
-        final double INF = Double.POSITIVE_INFINITY;
-        final double NINF = Double.NEGATIVE_INFINITY;
-
-        for (int anc : tree.getAncestors()) {
-            MPVariable[] k = ancestorPositionVars.get(anc);      // parent presence
-            int[] kc = siteConst.get(anc);
-
-            for (int child : tree.getChildren(anc)) {
-
-                boolean leaf = tree.isLeaf(child);
-                Integer[] x = leaf ? extantBinarySeqs.get(child) : null;
-                MPVariable[] l = leaf ? null : ancestorPositionVars.get(child);   // child presence
-                int[] lc = leaf ? null : siteConst.get(child);
-
-                MPVariable[] d = new MPVariable[nPos];           // null == constant 0
-                MPVariable[] pen = new MPVariable[nPos];
-
-                for (int pos = 0; pos < nPos; pos++) {
-
-                    if (deadNodes.contains(pos)) continue;
-
-                    if (nodesToSkip.contains(pos)) {             // merged block: shares the head's diff
-                        d[pos] = d[pos - 1];
-                        continue;
-                    }
-
-                    if (kc[pos] == 1) continue;                  // always present: no diff, no penalty
-
-                    if (!leaf && kc[pos] >= 0 && kc[pos] == lc[pos]) continue;   // both constant and equal
-
-                    // ---------------- difference variable ----------------
-                    if (leaf) {
-                        if (x[pos] == NON_GAP) {                 // diff = 1 - k
-                            d[pos] = solver.makeBoolVar("");
-                            addRow(1, 1, new MPVariable[]{d[pos], k[pos]}, new double[]{1, 1});
-                        } else {                                 // diff = k
-                            d[pos] = k[pos];
-                        }
-                    } else {
-                        d[pos] = solver.makeBoolVar("");
-                        MPVariable[] v = {d[pos], k[pos], l[pos]};
-                        addRow(NINF, 0, v, new double[]{1, -1, -1}).setIsLazy(true);   // d <= k + l
-                        addRow(0, INF,  v, new double[]{1, -1,  1});                   // d >= k - l
-                        addRow(0, INF,  v, new double[]{1,  1, -1});                   // d >= l - k
-                        addRow(NINF, 2, v, new double[]{1,  1,  1}).setIsLazy(true);   // d <= 2 - k - l
-                    }
-
-                    // ---------------- gap-opening variable ----------------
-                    if (pos == 0) {
-                        pen[pos] = d[pos];
-                    } else {
-                        int prev = pos - 1;
-                        if (leaf) {
-                            boolean xp = x[prev] == NON_GAP;
-                            boolean xc = x[pos] == NON_GAP;
-                            if (xp && !xc) {                                   // (1,0): pen = k[pos]
-                                pen[pos] = k[pos];
-                            } else if (!xp && xc) {                            // (0,1): pen = 1 - k[pos]
-                                pen[pos] = solver.makeBoolVar("");
-                                addRow(1, 1, new MPVariable[]{pen[pos], k[pos]}, new double[]{1, 1});
-                            } else if (xp) {                                   // (1,1): pen >= k[prev] - k[pos]
-                                pen[pos] = solver.makeBoolVar("");
-                                addRow(0, INF, new MPVariable[]{pen[pos], k[prev], k[pos]}, new double[]{1, -1, 1});
-                            } else {                                           // (0,0): pen >= k[pos] - k[prev]
-                                pen[pos] = solver.makeBoolVar("");
-                                addRow(0, INF, new MPVariable[]{pen[pos], k[pos], k[prev]}, new double[]{1, -1, 1});
-                            }
-                        } else {
-                            pen[pos] = solver.makeBoolVar("");
-
-                            // pen >= diff[pos] - diff[prev]   (diff[prev] == null means constant 0)
-                            if (d[prev] != null) {
-                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos], d[prev]}, new double[]{1, -1, 1});
-                            } else {
-                                addRow(0, INF, new MPVariable[]{pen[pos], d[pos]}, new double[]{1, -1});
-                            }
-                            // pen >= l[prev] + (1-k[prev]) + (1-l[pos]) + k[pos] - 3
-                            addRow(-1, INF, new MPVariable[]{pen[pos], l[prev], k[prev], l[pos], k[pos]},
-                                    new double[]{1, -1, 1, 1, -1});
-                            // pen >= l[pos] + (1-k[pos]) + (1-l[prev]) + k[prev] - 3
-                            addRow(-1, INF, new MPVariable[]{pen[pos], l[pos], k[pos], l[prev], k[prev]},
-                                    new double[]{1, -1, 1, 1, -1});
-                        }
-                    }
-
-                    // ---------------- objective components ----------------
-                    addTerm(objD, d[pos],   nodeWeights[pos] * RATIO);
-                    addTerm(objP, pen[pos], treeNeighbourAlphaPen[pos][child]);
-                }
-            }
-        }
     }
 
     /**
@@ -1204,7 +1229,7 @@ public class Mip {
 //            }
 //
 //        } else {
-//            if (GRASP.VERBOSE) {
+//            if (verbose) {
 //                System.out.println("Optimising indel parameters for distance-based MIP...");
 //            }
 //            double[] optimalParams = IndelPeeler.optimiseMuLambda(MIN_MU_LAMBDA_VALUE, MAX_MU_LAMBDA_VALUE, substModelName,
