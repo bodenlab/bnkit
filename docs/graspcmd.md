@@ -38,11 +38,11 @@ It can save:
 | Approach | Behavior |
 |---|---|
 | **Bi-directional edge (BE)** — *default* | Efficient; can represent ambiguous indel histories in a single POG |
-| **Mixed Integer Programming (MIP)** | More conservative and computationally heavier, but guarantees a globally optimal solution across all sites simultaneously |
+| **Mixed Integer Programming (MIP)** | Computationally heavier, but guarantees a globally optimal solution across all sites simultaneously |
 
 On top of BE and MIP, indels can also be coded as **Position Specific (PS)** or **Simple Indel Coding (SIC)**, and inferred by **Parsimony (P)** or **Maximum Likelihood (ML)** — six combined methods in total, plus the two MIP solvers, **SCIP** and **Gurobi** (both reach the same optimum; Gurobi is substantially faster, but its free academic licence is for non-commercial use only — see [MIP Indel Inference](#mip-indel-inference)).
 
-> Under 1,000 sequences usually finishes in under 10 minutes. Up to ~10,000 sequences is doable on a server (a "gappy" alignment slows things down). A clean alignment can run on a modern laptop with 16GB RAM in under a day.
+> When using **BEP**, under 1,000 sequences usually finishes in under 10 minutes. Up to ~10,000 sequences is doable on a server (a "gappy" alignment slows things down). A clean alignment can run on a modern laptop with 16GB RAM in under a day.
 
 ---
 
