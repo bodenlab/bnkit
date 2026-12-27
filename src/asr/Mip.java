@@ -1,14 +1,11 @@
 package asr;
 
-import bn.ctmc.*;
-import bn.ctmc.matrix.*;
 import com.google.ortools.linearsolver.MPConstraint;
 import com.google.ortools.linearsolver.MPObjective;
 import dat.EnumSeq;
 import dat.Enumerable;
 import dat.phylo.*;
 import dat.pog.POAGraph;
-import java.io.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import com.google.ortools.linearsolver.MPVariable;
@@ -18,7 +15,6 @@ import util.CachedOrToolsLoader;
 
 public class Mip {
 
-    private static final double MAX_PENALTY = 1000.0;
     public static double MIN_MU_LAMBDA_VALUE = 0.001;
     public static double MAX_MU_LAMBDA_VALUE = 100;
     private static final int GAP = 0;
@@ -40,29 +36,28 @@ public class Mip {
     private final String solverName;
     private final String substModelName;
     double[][] treeNeighbourAlphaPen;
-    boolean useBranchLengths;
     private MPSolver solver;
     private final Set<Integer> nodesToSkip = new HashSet<>();
     private final int[] nodeWeights;
     private HashMap<Integer, MPVariable[]> ancestorPositionVars;
     private MPObjective objective;
     private final HashMap<EdgeKey, MPVariable> edges = new HashMap<>();
-    private final HashMap<DiffKey, MPVariable> diff = new HashMap<>();
     private final int virtualEndIdx;
     private final HashSet<Integer> deadNodes;
     HashMap<Integer, Set<Integer>> nodesForcedToZero;
-    HashMap<Integer, Integer> insertionPoints;
     HashMap<Integer, HashMap<Integer, HashMap<Integer, Double>>> weightedAncestralPogs;
     private final HashMap<Integer, Double> objD;   // Weight * RATIO * diff
     private final HashMap<Integer, Double> objP;   // gap-opening penalty * pen
     private final HashMap<Integer, Double> objE;   // BETA * edge cost * edge
     private final HashMap<Integer, int[]> siteConst;
-    private boolean verbose = false;
-    private int timeLimit = 60 * 60 * 1000; // default time limit in milliseconds (1 hour)
+    private final boolean verbose;
+    private final int timeLimit; // MIP solver time limit in minutes
 
     public Mip(POGTree pogTree, EnumSeq.Alignment<Enumerable> aln, String solverName, String substModelName,
-               int nThreads, boolean useBranchLengths, boolean verbose, int timeLimit) {
+               int nThreads, boolean verbose, int timeLimit) {
 
+        this.verbose = verbose;
+        this.timeLimit = timeLimit;
         this.tree = pogTree.getTree();
         this.extantBinarySeqs = createBinarySeqMap(aln, tree);
         this.alnPog = new POAGraph(aln);
@@ -75,18 +70,14 @@ public class Mip {
         this.nThreads = nThreads;
         this.solverName = solverName;
         this.substModelName = substModelName;
-        this.useBranchLengths = useBranchLengths;
         this.nodeWeights = new int[nPos];
         Arrays.fill(this.nodeWeights, 1);
         this.virtualEndIdx = nPos;
         this.deadNodes = this.identifyGapOnlyColumns();
         this.identifyNodesToSkip();
         this.nodesForcedToZero = findNodesSetToZero();
-        this.insertionPoints = findInsertionPoints();
         this.weightedAncestralPogs = kernelAncestorPogs();
         this.treeNeighbourAlphaPen = calcLogDistPenalties();
-        this.verbose = verbose;
-        this.timeLimit = timeLimit;
     }
 
     /**
@@ -731,24 +722,24 @@ public class Mip {
      * @return
      */
     private double[] edgeCosts(double[] support,  int[] blockOfEdges, int[] blockSize, double alpha) {
-       int nEdges = support.length;
-       double[] clipped = new double[nEdges];
-       for (int e = 0; e < nEdges; e++) {
-           clipped[e] = Math.max(support[e], 0.0);
-       }
+        int nEdges = support.length;
+        double[] clipped = new double[nEdges];
+        for (int e = 0; e < nEdges; e++) {
+            clipped[e] = Math.max(support[e], 0.0);
+        }
 
-       double[] siteTotal = new double[blockSize.length];
-       for (int e = 0; e < nEdges; e++) {
-           siteTotal[blockOfEdges[e]] += clipped[e];
-       }
+        double[] siteTotal = new double[blockSize.length];
+        for (int e = 0; e < nEdges; e++) {
+            siteTotal[blockOfEdges[e]] += clipped[e];
+        }
 
-       double[] costs = new double[nEdges];
-       for (int e = 0; e < nEdges; e++) {
-              int g = blockOfEdges[e];
-              costs[e] = -Math.log((clipped[e] + alpha / blockSize[g]) / (siteTotal[g] + alpha));
-       }
+        double[] costs = new double[nEdges];
+        for (int e = 0; e < nEdges; e++) {
+            int g = blockOfEdges[e];
+            costs[e] = -Math.log((clipped[e] + alpha / blockSize[g]) / (siteTotal[g] + alpha));
+        }
 
-       return costs;
+        return costs;
     }
 
     private HashMap<Integer, double[]> supportFromAllLeaves(HashMap<Integer, double[]> supportFromBelow,
@@ -775,7 +766,7 @@ public class Mip {
     }
 
     private HashMap<Integer, double[]> supportFromBelow(double decayFactor,  List<List<Integer>> edgesUsed,
-                                  HashMap<Integer, Integer> leafNumber, int nEdges) {
+                                                        HashMap<Integer, Integer> leafNumber, int nEdges) {
 
 
 
@@ -1027,17 +1018,6 @@ public class Mip {
         return binarySeqMap;
     }
 
-    private PIPSubstModel createGapSubstModel(double mu, double lambda) {
-        PIPSubstModel gapModel;
-        switch (substModelName) {
-            case "JTT" -> gapModel = new JTTPIP(mu, lambda);
-            case "JC" -> gapModel = new JCPIP(mu, lambda);
-
-            default -> throw new IllegalArgumentException("Unrecognized gap substitution model: " + substModelName);
-        }
-        return gapModel;
-    }
-
     private HashMap<Integer, Set<Integer>> findNodesSetToZero() {
 
         HashMap<Integer, Set<Integer>> forcedZero = new HashMap<>();
@@ -1070,30 +1050,6 @@ public class Mip {
         }
 
         return forcedZero;
-    }
-
-    private HashMap<Integer, Integer> findInsertionPoints() {
-        HashMap<Integer, Integer> insertionPoints = new HashMap<>();
-        Map<String, Integer> alnMap = aln.getMap();
-
-        for (int colIdx = 0; colIdx < aln.getWidth(); colIdx++) {
-
-            if (this.deadNodes.contains(colIdx)) {
-                insertionPoints.put(colIdx, null);
-                continue;
-            }
-
-            Set<Integer> S = IdxTree.findNonGappedLeaves(tree, aln, colIdx, alnMap);
-            int commonAncestor = IdxTree.findMRCA(tree, S);
-
-            if (commonAncestor == 0) {
-                insertionPoints.put(colIdx, null);
-            } else {
-                insertionPoints.put(colIdx, commonAncestor);
-            }
-        }
-
-        return insertionPoints;
     }
 
     public static int[] append(int[] arr, int val) {
@@ -1165,7 +1121,6 @@ public class Mip {
      * Allows this to be used as a key in hash maps.
      */
     record EdgeKey(int from, int to, int ancestorIdx) {}
-    record DiffKey(int ancestorIdx, int childIdx, int pos) {}
 
 
 //    void calcColRates() {

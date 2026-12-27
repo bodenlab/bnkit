@@ -17,7 +17,6 @@ import java.io.IOException;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
-import asr.IndelSegmentation.RATE_CATEGORY;
 
 /**
  * Command line version of GRASP.
@@ -28,16 +27,21 @@ import asr.IndelSegmentation.RATE_CATEGORY;
  */
 public class GRASP {
 
-    public static String VERSION = "22-Nov-2026";
+    public static String VERSION = "27-Dec-2026";
 
     public static void usage() {
         usage(0, null);
     }
 
     public static void usage(int error, String msg) {
+        if (error != 0) {
+            // errors: say what is wrong, and where to find the full help, instead of burying
+            // the message below the whole help text
+            System.err.println("Error " + error + ": " + msg);
+            System.err.println("Usage: asr.GRASP -a <alignment> -n <tree> [options] (use --help for all options)");
+            System.exit(error);
+        }
         PrintStream out = System.out;
-        if (error != 0)
-            out = System.err;
         out.println("""
                 Usage: asr.GRASP\s
                 \t[-a | --aln <filename>]
@@ -51,18 +55,21 @@ public class GRASP {
                 \t{-t | --threads <number>}
                 \t{-j | --joint (default)}
                 \t{-m | --marginal <branchpoint-id>}
-                \t{--indel-method <methodname>} (select one from BEP(default) BEML SICP SICML PSP PSML SCIP Gurobi)
+                \t{--indel-method <methodname>} (select one from BEP(default) BEML SICP SICML PSP PSML MIP)
+                \t{--mip-solver <solvername>} (select one from SCIP (default) Gurobi)
                 \t{--supported-path <methodname>} (select one from DIJKSTRA(default) ASTAR)
                 \t{--nogap}
                 \t{--seed <seed>}
                 \t{--nonibble}
                 \t{--exclude-noedge}
                 \t{--save-as <list-of-formats>} (select multiple from FASTA CLUSTAL TREE DISTRIB ASR DOT TREES)
-                \t{--save-all} (saves reconstruction with ALL formats)
+                \t{--save-all} (saves FASTA CLUSTAL TREE DISTRIB ASR DOT; TREES and POAG are only saved when requested)
                 \t{--save-tree} (bypasses inference and re-saves the tree with ancestor nodes labelled as per GRASP's
                 \tdepth-first labelling scheme starting with N0)
-                \t{--save-poag { <branchpoint-id> } (bypasses inference and saves the input alignment as a POAG
+                \t{--save-poag {<branchpoint-id>}} (bypasses inference and saves the input alignment as a POAG
                 \t(partial order alignment graph of extant sequences under specified ancestor [default N0])
+                \t{--solver-time-limit <minutes>} (default 720)
+                \t{--gamma-cat <number>} (number of discrete gamma categories for indel rates, default 20)
                 \t{--time}{--verbose}{--help}
                 """);
         out.println("""
@@ -95,12 +102,15 @@ public class GRASP {
                 "\t-s (or --substitution-model) specifies what evolutionary model to use for inferring character states (see below)\n" +
                 "\t-rf (or --rates-file) specifies a tabulated file with relative, position-specific substitution rates\n\t\tWe recommend the use of this generally, but specifically for trees with great distances, and with biologically diverse entries\n\t\tAs an example, IQ-TREE produces rates on the accepted format with the --rate option (--mlrate is NOT supported yet).\n" +
                 "\t-ef (or --empirical-freqs) specifies a tabulated file with the headers Character & Proportion that contain\n\t\tstationary character frequencies for the chosen substitution model. The standard stationary character frequencies of a\n\t\tchosen substitution model are used by default when -ef is not specified\n" +
-                "\t--include-extants means that extants are included in output files (when the format allows)\n" +
+                "\t --mip-solver specifies the MIP solver to use for globally optimal indel inference. SCIP is the an open-source solver that\n\t\tis included with GRASP, and Gurobi is a commercial solver that requires a separate installation.\n\t\tBoth solvers return the same results, but Gurobi is faster. Free academic licenses can be easily obtained for Gurobi.\n" +
+                "\t\tSCIP always runs on a single thread, whatever --threads is set to.\n" +
+                "\t--include-extants means that extants are included in output files (only FASTA)\n" +
                 "\t--nogap means that the gap-character is excluded in the resulting output (when the format allows)\n" +
                 "\t--nonibble de-activates the removal of indices in partial order graphs that cannot form a path from start to end\n" +
                 "\t--orphans de-activates the removal of orphaned indel trees\n" +
                 "\t--exclude-noedge removes non-existing edge as an option for parsimony in BEP\n" +
-                "\t--solver-time-limit the maximum time the MIP solver can run for in minutes before defaulting to BEP indel inference\n" +
+                "\t--solver-time-limit the maximum time the MIP solver may run for, in minutes (default 720). The best solution found so far is used;\n\t\tif none was found in time, GRASP stops with an error\n" +
+                "\t--random-rates, --simple-rates, --seq-rates and --col-rates are experimental indel-rate options (in development)\n" +
                 "\t--verbose prints out information about steps undertaken, and --time the time it took to finish\n" +
                 "\t-h (or --help) will print out this screen\n");
         out.println("""
@@ -120,11 +130,8 @@ public class GRASP {
                 \tSICML: simple indel-coding maximum likelihood (uses uniform evolutionary model)
                 \tPSP: position-specific (maximum) parsimony
                 \tPSML: position-specific maximum likelihood (uses uniform evolutionary model)
-                \tSCIP: globally optimal distance sensitive parsimony-based indel history using the open-source
-                \t\tSCIP solver (https://www.scipopt.org/). Does not support multi-threading
-                \tGurobi: globally optimal distance sensitive parsimony-based indel history.
-                \t\tRequires local installation of Gurobi to run (https://www.gurobi.com/downloads/)
-                \tAdd '*' to method name for less conservative setting (if available) or to use a default gap opening penalty of 2 for SCIP or Gurobi\s
+                \tMIP: Mixed Integer Programming (MIP) based approach for globally optimal parsimony-based indel history.
+                \t\t Use option --mip-solver to specify the MIP solver to use. The default is SCIP.
                 """);
         out.println("""
                 Substitution-models:\s
@@ -140,9 +147,7 @@ public class GRASP {
                 "\tGreater number of threads may improve processing time up to a point when coordination chokes performance; default is 4 threads.\n" +
                 "\tRunning GRASP requires large memory and in most cases Java needs to be run with the option -Xmx20g, \n\twhere 20g specifies that 20GB of RAM should be available.\n" +
                 "\n~ This is version " + VERSION + " ~");
-        if (msg != null)
-            out.println("\n" + msg + " (Error " + error + ")");
-        System.exit(error);
+        System.exit(0);
     }
 
 
@@ -184,6 +189,7 @@ public class GRASP {
 
     // OUTPUT FORMATS
     private static boolean SAVE_AS = false;
+    private static boolean SAVE_ALL = false; // --save-all was used
     private static boolean INCLUDE_EXTANTS = false;
     private static final String[] FORMATS = new String[]{"FASTA", "DISTRIB", "CLUSTAL", "TREE", "ASR", "DOT", "TREES", "POAG"};
     private static boolean GAPPY = true;
@@ -201,27 +207,25 @@ public class GRASP {
 
     // INDEL INFERENCE SETTINGS
     private static final int BEP = 0;
-    private static final int BEPML = 1;
+    private static final int BEML = 1;
     private static final int SICP = 2;
     private static final int SICML = 3;
     private static final int PSP = 4;
     private static final int PSML = 5;
-    private static final int SCIP = 6;
-    private static final int GUROBI = 7;
-    public static RATE_CATEGORY INDEL_RATE = RATE_CATEGORY.HIGH;
+    private static final int MIP = 6;
     public static int MIP_SOLVER_TIME_LIMIT_MINUTES = 720; // 12 hours
-    private static final String[] INDELS = new String[]{"BEP", "BEML", "SICP", "SICML", "PSP", "PSML", "SCIP", "Gurobi"};
+    private static final String[] INDELS = new String[]{"BEP", "BEML", "SICP", "SICML", "PSP", "PSML", "MIP"};
     private static int INDEL_IDX = 0; // default indel approach is that above indexed 0
-    private static final String[] SPATH = new String[]{"DIJKSTRA", "ASTAR"};
+    private static String MIP_SOLVER = "SCIP";
+
     public static boolean RANDOM_RATES = false;
     public static boolean SIMPLE_RATES = false;
     public static boolean SEQ_RATES = false; // in development
     public static boolean COL_RATES = false; // in development
-    public static boolean INDEL_CONSERVATIVE = true;
-    public static boolean DISTANCE_BASED_MIP = true;
     public static int NUM_GAMMA_CATEGORIES = 20;
 
     // Mode for BEP
+    private static final String[] SPATH = new String[]{"DIJKSTRA", "ASTAR"};
     public static boolean RECODE_NULL = true;
     public static boolean REMOVE_INDEL_ORPHANS = true;
     public static boolean ONLYINDEL = false;
@@ -308,16 +312,20 @@ public class GRASP {
             if (indelpred == null)
                 usage(3, INDELS[INDEL_IDX] + " is not implemented");
 
-            performColumnInference(indelpred);
+            if (ONLYINDEL) {
+                saveIndelSolution(indelpred);
+            } else {
+                performColumnInference(indelpred);
 
-            Map<Object, POGraph> pogs = indelpred.getAncestors(MODE);
-            ancestors = storePOGsInArray(pogs);
+                Map<Object, POGraph> pogs = indelpred.getAncestors(MODE);
+                ancestors = storePOGsInArray(pogs);
 
-            ancnames = new String[pogs.size()];
-            if (NEED_CONSENSUS) {
-                ancseqs_gappy = new Object[pogs.size()][];
-                ancseqs_nogap = new Object[pogs.size()][];
-                extractAncestralSequences(ancseqs_gappy, ancseqs_nogap, pogs, indelpred, ancnames);
+                ancnames = new String[pogs.size()];
+                if (NEED_CONSENSUS) {
+                    ancseqs_gappy = new Object[pogs.size()][];
+                    ancseqs_nogap = new Object[pogs.size()][];
+                    extractAncestralSequences(ancseqs_gappy, ancseqs_nogap, pogs, indelpred, ancnames);
+                }
             }
         }
 
@@ -350,134 +358,217 @@ public class GRASP {
         return runTravis;
     }
 
+
+    /** Report a command-line error through the right usage screen (GRASP or TrAVIS). Exits. */
+    private static void fail(int code, String msg) {
+        if (RUN_TRAVIS) {
+            TrAVIS.usage(code, msg);
+        } else {
+            usage(code, msg);
+        }
+    }
+
+    /**
+     * True if the raw command-line token is "-shortName" or "--longName", ignoring case.
+     * Either name may be null if the option only has one form.
+     */
+    private static boolean opt(String token, String shortName, String longName) {
+        if (token.startsWith("--")) {
+            return longName != null && token.substring(2).equalsIgnoreCase(longName);
+        }
+        if (token.startsWith("-")) {
+            return shortName != null && token.substring(1).equalsIgnoreCase(shortName);
+        }
+        return false;
+    }
+
+    /**
+     * The value of an option, which is the token at index i (the option itself is at i - 1).
+     * Fails if there is no such token, or if it looks like another option.
+     */
+    private static String requireValue(String[] args, int i) {
+        if (i >= args.length) {
+            fail(5, "Option " + args[i - 1] + " is missing its value");
+        }
+        String value = args[i];
+        if (value.length() > 1 && value.charAt(0) == '-' && Character.isLetter(value.charAt(1))) {
+            fail(5, "Option " + args[i - 1] + " is missing its value (found option " + value + " instead)");
+        }
+        return value;
+    }
+
+    private static int parseInt(String value, String option) {
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            fail(2, "Option " + option + " needs an integer, but got \"" + value + "\"");
+            return 0; // not reached, fail() exits
+        }
+    }
+
+    private static int parsePositiveInt(String value, String option) {
+        int n = parseInt(value, option);
+        if (n < 1) {
+            fail(2, "Option " + option + " needs a positive integer, but got " + n);
+        }
+        return n;
+    }
+
+    private static double parseDouble(String value, String option) {
+        try {
+            return Double.parseDouble(value);
+        } catch (NumberFormatException e) {
+            fail(2, "Option " + option + " needs a number, but got \"" + value + "\"");
+            return 0; // not reached, fail() exits
+        }
+    }
+
+    /** Index of value in options (ignoring case), or -1. */
+    private static int indexOfIgnoreCase(String[] options, String value) {
+        for (int i = 0; i < options.length; i++) {
+            if (options[i].equalsIgnoreCase(value)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void setSubstitutionModel(String name) {
+        int idx = indexOfIgnoreCase(MODELS, name);
+        if (idx < 0) {
+            fail(1, name + " is not a valid model name for option --substitution-model");
+        }
+        MODEL_IDX = idx;
+    }
+
+    /** Parse an ancestor number given as "<number>" or "N<number>". */
+    private static int parseAncestorNumber(String ancid, String hint) {
+        if (ancid.startsWith("N")) {
+            ancid = ancid.substring(1);
+        }
+        try {
+            return Integer.parseInt(ancid);
+        } catch (NumberFormatException e) {
+            usage(2, ancid + " is not a valid ancestor name (use <number>, or \"N<number>\", where <number> "
+                    + "starts with 0 at root, depth-first). " + hint);
+            return 0; // not reached, usage() exits
+        }
+    }
+
     /**
      * Parse command line arguments for TrAVIS
      * @param args command line arguments
      */
     private static void parseTravisArgs(String[] args) {
 
+        // help first, so an earlier mistake does not hide it
+        for (String s : args) {
+            if (opt(s, "h", "help")) {
+                TrAVIS.usage();
+            }
+        }
+
         // Because we are creating distributions as we parse the data, need to find the seed first
         for (int a = 0; a < args.length; a++) {
-            if (args[a].startsWith("-")) {
-                String arg = args[a].substring(1);
-                if ((arg.equalsIgnoreCase("-seed") && args.length > a + 1)) {
-                    SEED = Integer.parseInt(args[++a]);
-                    break;
-                }
+            if (opt(args[a], null, "seed")) {
+                SEED = parseInt(requireValue(args, a + 1), "--seed");
+                break;
             }
         }
 
         for (int a = 0; a < args.length; a++) {
-            if (args[a].startsWith("-")) {
-                String arg = args[a].substring(1);
+            String arg = args[a];
 
-                if (arg.equalsIgnoreCase("-travis")) {
-                    continue;
+            if (!arg.startsWith("-")) {
+                fail(5, "Unexpected argument \"" + arg + "\" (it is not an option, and not the value of one)");
+            }
+
+            if (opt(arg, null, "travis")) {
+                continue;
+            } else if (opt(arg, "n0", "ancestor")) {
+                ANCSEQ = requireValue(args, ++a);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, "a", "aln")) {
+                ALIGNMENT = requireValue(args, ++a);
+            } else if (opt(arg, "n", "nwk")) {
+                NEWICK = requireValue(args, ++a);
+            } else if (opt(arg, null, "no-recon")) {
+                TRAVIS_LEARN_NO_RECON = true; // bypasses reconstruction and just produces TrAVIS parameters based on input tree and alignment
+            } else if (opt(arg, "o", "output-folder")) {
+                OUTPUT = requireValue(args, ++a);
+            } else if (opt(arg, null, "seed")) {
+                ++a; // already parsed above
+            } else if (opt(arg, "pre", "prefix")) {
+                PREFIX = requireValue(args, ++a);
+            } else if (opt(arg, null, "extants")) {
+                EXTANTS_N = parsePositiveInt(requireValue(args, ++a), arg);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "dgamma")) {
+                TREE_GAMMA_SHAPE = parseDouble(requireValue(args, ++a), arg);
+                TREE_GAMMA_SCALE = parseDouble(requireValue(args, ++a), arg);
+                if (a + 1 < args.length && !args[a + 1].startsWith("-")) {
+                    SCALEDIST = parseDouble(args[++a], arg); // brdist_scale
                 }
-
-                if (arg.equalsIgnoreCase("n0") || arg.equalsIgnoreCase("-ancestor") && args.length > a + 1) {
-                    ANCSEQ = args[++a];
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if ((arg.equalsIgnoreCase("-aln") || arg.equalsIgnoreCase("a")) && args.length > a + 1) {
-                    ALIGNMENT = args[++ a];
-                } else if (arg.equalsIgnoreCase("-nwk")  || arg.equalsIgnoreCase("n") && args.length > a + 1) {
-                    NEWICK = args[++a];
-                } else if (arg.equalsIgnoreCase("-no-recon")) {
-                    TRAVIS_LEARN_NO_RECON = true; // bypasses reconstruction and just produces TrAVIS parameters based on input tree and alignment
-                } else if (arg.equalsIgnoreCase("o") || arg.equalsIgnoreCase("-output-folder") && args.length > a + 1) {
-                    OUTPUT = args[++a];
-                } else if (arg.equalsIgnoreCase("-seed") && args.length > a + 1) {
-                    ++a; // can skip over as we would've already parsed above
-                } else if ((arg.equalsIgnoreCase("-prefix") || arg.equalsIgnoreCase("pre")) && args.length > a + 1) {
-                    PREFIX = args[++a];
-                } else if (arg.equalsIgnoreCase("-extants") && args.length > a + 1) {
-                    EXTANTS_N = Integer.parseInt(args[++a]);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-dgamma") && args.length > a + 2) {
-                    TREE_GAMMA_SHAPE = Double.parseDouble(args[a+1]);
-                    TREE_GAMMA_SCALE = Double.parseDouble(args[a+2]);
-                    if (args.length > a + 3 && !args[a + 3].startsWith("-")) {
-                        SCALEDIST = Double.parseDouble(args[a+3]); // brdist_scale
-                    }
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-no-gap")) {
-                    GAPPY = false;
-                } else if (arg.equalsIgnoreCase("-learn")) {
-                    LEARN = true;
-                } else if (arg.equalsIgnoreCase("-verbose")) {
-                    VERBOSE = true;
-                } else if (arg.equalsIgnoreCase("-help") || arg.equalsIgnoreCase("h")) {
-                    TrAVIS.usage();
-                } else if ((arg.equalsIgnoreCase("s") || arg.equalsIgnoreCase("-substitution-model")) && args.length > a + 1) {
-                    boolean found_model = false;
-                    for (int i = 0; i < MODELS.length; i++) {
-                        if (args[a + 1].equalsIgnoreCase(MODELS[i])) {
-                            MODEL_IDX = i;
-                            found_model = true;
-                        }
-                    }
-                    if (!found_model)
-                        TrAVIS.usage(1, args[a + 1] + " is not a valid model name for option --substitution-model");
-
-                } else if ((arg.equalsIgnoreCase("-rates-file") || arg.equalsIgnoreCase("rf")) && args.length > a + 1) {
-                    RATESFILE = args[++a];
-                } else if (arg.equalsIgnoreCase("-indel-rate-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a + 1]);
-                    INDEL_RATE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-subst-rate-distrib")) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a+1]);
-                    SUBST_RATE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-indel-length-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a+1]);
-                    INDEL_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-insertion-length-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a+1]);
-                    INSERTION_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-deletion-length-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a+1]);
-                    DELETION_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-delprop") && args.length > a + 1) {
-                    DELETIONPROP = Double.parseDouble(args[++a]);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-length") || arg.equalsIgnoreCase("l") && args.length > a + 1) {
-                    ANCSEQ_LENGTH = Integer.parseInt(args[++a]);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-dist-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a+1]);
-                    TREE_DISTANCE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-leaf2root-distrib") && args.length > a + 1) {
-                    String[] params = TrAVIS.parseDistribParamString(args[a + 1]);
-                    LEAF2ROOT_DISTANCE_MODEL = Distrib.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS]);
-                    PERFORM_TRAVIS_SIMUL = true;
-                } else if (arg.equalsIgnoreCase("-copy-tree") && args.length > a + 1) {
-                    COPY_TREE = true;
-                } else if (arg.equalsIgnoreCase("-extants-only")) {
-                    EXTANTS_ONLY = true;
-                } else if (arg.equalsIgnoreCase("sa") || arg.equalsIgnoreCase("-save-as") && args.length > a + 1) {
-                    boolean found_format = false;
-                    for (int i = 0; i < TrAVIS.TRAVIS_FORMATS.length; i++) {
-                        if (args[a + 1].equalsIgnoreCase(TrAVIS.TRAVIS_FORMATS[i])) {
-                            TRAVIS_FORMAT_IDX = i;
-                            found_format = true;
-                        }
-                    }
-                    if (!found_format)
-                        TrAVIS.usage(1, args[a + 1] + " is not a valid format name");
-                } else if ((arg.equalsIgnoreCase("-threads") || arg.equalsIgnoreCase("t")) && args.length > a + 1) {
-                        try {
-                            NTHREADS = Integer.parseInt(args[++a]);
-                        } catch (NumberFormatException e) {
-                            TrAVIS.usage(2, "Failed to set number of threads for option --threads: " + args[a] + " is not a valid integer");
-                        }
-                } else {
-                    TrAVIS.usage(5, "Unknown option or missing required argument: \"" + args[a] + "\"");
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "no-gap")) {
+                GAPPY = false;
+            } else if (opt(arg, null, "learn")) {
+                LEARN = true;
+            } else if (opt(arg, null, "verbose")) {
+                VERBOSE = true;
+            } else if (opt(arg, "s", "substitution-model")) {
+                setSubstitutionModel(requireValue(args, ++a));
+            } else if (opt(arg, "rf", "rates-file")) {
+                RATESFILE = requireValue(args, ++a);
+            } else if (opt(arg, null, "indel-rate-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                INDEL_RATE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "subst-rate-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                SUBST_RATE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "indel-length-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                INDEL_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "insertion-length-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                INSERTION_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "deletion-length-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                DELETION_LENGTH_MODEL = IndelModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "delprop")) {
+                DELETIONPROP = parseDouble(requireValue(args, ++a), arg);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, "l", "length")) {
+                ANCSEQ_LENGTH = parsePositiveInt(requireValue(args, ++a), arg);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "dist-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                TREE_DISTANCE_MODEL = RateModel.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS], SEED);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "leaf2root-distrib")) {
+                String[] params = TrAVIS.parseDistribParamString(requireValue(args, ++a));
+                LEAF2ROOT_DISTANCE_MODEL = Distrib.create(params[DISTRIB_NAME], params[DISTRIB_PARAMS]);
+                PERFORM_TRAVIS_SIMUL = true;
+            } else if (opt(arg, null, "copy-tree")) {
+                COPY_TREE = true;
+            } else if (opt(arg, null, "extants-only")) {
+                EXTANTS_ONLY = true;
+            } else if (opt(arg, "sa", "save-as")) {
+                String format = requireValue(args, ++a);
+                int idx = indexOfIgnoreCase(TrAVIS.TRAVIS_FORMATS, format);
+                if (idx < 0) {
+                    TrAVIS.usage(1, format + " is not a valid format name");
                 }
+                TRAVIS_FORMAT_IDX = idx;
+            } else if (opt(arg, "t", "threads")) {
+                NTHREADS = parsePositiveInt(requireValue(args, ++a), arg);
+            } else {
+                TrAVIS.usage(5, "Unknown option: \"" + arg + "\"");
             }
         }
     }
@@ -487,181 +578,139 @@ public class GRASP {
      * @param args command line arguments
      */
     private static void parseGRASPArgs(String[] args) {
+
+        // help first, so an earlier mistake does not hide it
+        for (String s : args) {
+            if (opt(s, "h", "help")) {
+                usage();
+            }
+        }
+
         for (int a = 0; a < args.length; a++) {
-            if (args[a].startsWith("-")) {
-                String arg = args[a].substring(1);
-                if ((arg.equalsIgnoreCase("-aln") || arg.equalsIgnoreCase("a")) && args.length > a + 1) {
-                    ALIGNMENT = args[++a];
-                } else if ((arg.equalsIgnoreCase("-nwk") || arg.equalsIgnoreCase("n")) && args.length > a + 1) {
-                    NEWICK = args[++a];
-                } else if ((arg.equalsIgnoreCase("-output-folder") || arg.equalsIgnoreCase("o")) && args.length > a + 1) {
-                    OUTPUT = args[++a];
-                } else if ((arg.equalsIgnoreCase("-input-folder") || arg.equalsIgnoreCase("i")) && args.length > a + 1) {
-                    INPUT = args[++a];
-                } else if ((arg.equalsIgnoreCase("-prefix") || arg.equalsIgnoreCase("pre")) && args.length > a + 1) {
-                    PREFIX = args[++a];
-                } else if ((arg.equalsIgnoreCase("-rates-file") || arg.equalsIgnoreCase("rf")) && args.length > a + 1) {
-                    RATESFILE = args[++a];
-                } else if ((arg.equalsIgnoreCase("-seed") && args.length > a + 1)) {
-                    SEED = Integer.parseInt(args[++a]);
-                } else if (arg.equalsIgnoreCase("-joint") || arg.equalsIgnoreCase("j")) {
-                    MODE = Inference.JOINT;
-                } else if (arg.equalsIgnoreCase("-random-rates")) {
-                    RANDOM_RATES = true;
-                } else if (arg.equalsIgnoreCase("-simple-rates")) {
-                    SIMPLE_RATES = true;
-                } else if (arg.equalsIgnoreCase("-seq-rates")) {
-                    SEQ_RATES = true;
-                } else if (arg.equalsIgnoreCase("-col-rates")) {
-                    COL_RATES = true;
-                } else if ((arg.equalsIgnoreCase("-marginal") || arg.equalsIgnoreCase("m")) && args.length > a + 1) {
-                    MODE = Inference.MARGINAL;
-                    String ancid = args[++a];
-                    if (ancid.startsWith("N"))
-                        ancid = ancid.substring(1);
-                    try {
-                        MARG_NODE = Integer.parseInt(ancid);
-                    } catch (NumberFormatException e) {
-                        usage(2, args[a] + " is not a valid ancestor name (use <number>, or \"N<number>\", where <number> starts with 0 at root, depth-first). Tip: perform joint reconstruction first to check branch point numbering in tree.");
-                    }
-                } else if (arg.equalsIgnoreCase("-onlyindel")) {
-                    MODE = null;
-                    ONLYINDEL = true;
-                } else if ((arg.equalsIgnoreCase("-substitution-model") || arg.equalsIgnoreCase("s")) && args.length > a + 1) {
-                    boolean found_model = false;
-                    for (int i = 0; i < MODELS.length; i++) {
-                        if (args[a + 1].equalsIgnoreCase(MODELS[i])) {
-                            MODEL_IDX = i;
-                            found_model = true;
-                        }
-                    }
-                    if (!found_model)
-                        usage(1, args[a + 1] + " is not a valid model name for option --substitution-model");
-                } else if ((arg.equalsIgnoreCase("-indel-method") || arg.equalsIgnoreCase("indel")) && args.length > a + 1) {
-                    boolean found_indel = false;
-                    for (int i = 0; i < INDELS.length; i++) {
-                        if (args[a + 1].startsWith(INDELS[i])) {
-                            INDEL_IDX = i;
-                            found_indel = true;
-                            if (args[a + 1].endsWith("*")) {
-                                INDEL_CONSERVATIVE = false;
-                                DISTANCE_BASED_MIP = false;
-                            }
-                        }
-                    }
-                    if (!found_indel)
-                        usage(3, args[a + 1] + " is not a valid indel approach for option --indel-method");
-                } else if (arg.equalsIgnoreCase("-supported-path") && args.length > a + 1) {
-                    boolean found_spath = false;
-                    for (int i = 0; i < SPATH.length; i++) {
-                        if (args[a + 1].startsWith(SPATH[i])) {
-                            // default supported path approach is that above indexed 0
-                            POGraph.SUPPORTED_PATH_DEFAULT = i;
-                            found_spath = true;
-                        }
-                    }
-                    if (!found_spath)
-                        usage(6, args[a + 1] + " is not a valid method for option --supported-path");
-                } else if ((arg.equalsIgnoreCase("-save-as") || arg.equalsIgnoreCase("sa")) && args.length > a + 1) {
-                    String format = "<none given>";
-                    for (int a1 = a + 1; a1 < args.length; a1++) {
-                        if (args[a1].startsWith("-"))
-                            break;
-                        format = args[a1];
-                        boolean found_format = false;
-                        for (int i = 0; i < FORMATS.length; i++) {
-                            if (format.equalsIgnoreCase(FORMATS[i])) {
-                                SAVE_AS_IDX[i] = true;
-                                found_format = true;
-                                break;
-                            }
-                        }
-                        if (!found_format)
-                            usage(1, args[a + 1] + " is not a valid format name for option --save-as");
-                    }
-                    SAVE_AS = true;
-                } else if (arg.equalsIgnoreCase("-save-all")) {
-                    for (int i = 0; i < FORMATS.length - 2; i++)
-                        SAVE_AS_IDX[i] = true;
-                    SAVE_AS = true;
-                } else if (arg.equalsIgnoreCase("-save-tree")) {
-                    BYPASS = true;
-                    SAVE_AS = true;
-                    SAVE_AS_IDX[3] = true;
-                } else if (arg.equalsIgnoreCase("-save-poag")) {
-                    MARG_NODE = 0;
-                    BYPASS = true;
-                    SAVE_AS = true;
-                    SAVE_AS_IDX[9] = true;
-                    if (a + 1 < args.length) {
-                        String ancid = args[++a];
-                        if (ancid.startsWith("-")) { // another option, so no ancestor given
-                            a--;
-                            continue;
-                        } else { // ancestor specified
-                            if (ancid.startsWith("N"))
-                                ancid = ancid.substring(1);
-                            try {
-                                MARG_NODE = Integer.parseInt(ancid);
-                            } catch (NumberFormatException e) {
-                                usage(2, args[a] + " is not a valid ancestor name (use <number>, or \"N<number>\", where <number> starts with 0 at root, depth-first). Tip: use option --save-tree to check branch point numbering in tree.");
-                            }
-                        }
-                    }
-                } else if (arg.equalsIgnoreCase("-exclude-noedge")) {
-                    RECODE_NULL = false;
-                } else if (arg.equalsIgnoreCase("-include-extants")) {
-                    INCLUDE_EXTANTS = true;
-                } else if ((arg.equalsIgnoreCase("-empirical-freqs") || arg.equalsIgnoreCase("ef")) && args.length > a + 1) {
-                    EMPIRICAL_FREQS_FILE = args[++a];
-                } else if ((arg.equalsIgnoreCase("-threads") || arg.equalsIgnoreCase("t")) && args.length > a + 1) {
-                    try {
-                        NTHREADS = Integer.parseInt(args[++a]);
-                    } catch (NumberFormatException e) {
-                        usage(2, "Failed to set number of threads for option --threads: " + args[a] + " is not a valid integer");
-                    }
-                } else if ((arg.equalsIgnoreCase("-gamma-cat")) && args.length > a + 1) {
-                    try {
-                        NUM_GAMMA_CATEGORIES = Integer.parseInt(args[++a]);
-                    } catch (NumberFormatException e) {
-                        usage(2, "Failed to set number of discrete Gamma categories for option --gamma-cat: " + args[a] + " is not a valid integer");
-                    }
+            String arg = args[a];
 
-                } else if (arg.equalsIgnoreCase("-nogap")) {
-                    GAPPY = false;
-                } else if (arg.equalsIgnoreCase("-indel-prior")) {
+            if (!arg.startsWith("-")) {
+                usage(5, "Unexpected argument \"" + arg + "\" (it is not an option, and not the value of one)");
+            }
 
-                    switch (args[++a].toUpperCase()) {
-                        case "LOWGAP" -> {
-                            INDEL_RATE = RATE_CATEGORY.LOW;
-                        }
-                        case "HIGHGAP" -> {
-                            INDEL_RATE = RATE_CATEGORY.HIGH;
-                        }
-                        default ->
-                                usage(25, args[a] + " is not a valid indel prior (choose from LOWGAP (UniRef30), HIGHGAP (PFAM))");
-                    }
-
-                } else if (arg.equalsIgnoreCase("-verbose")) {
-                    VERBOSE = true;
-                } else if (arg.equalsIgnoreCase("-time")) {
-                    TIME = true;
-                } else if (arg.equalsIgnoreCase("-nonibble")) {
-                    NIBBLE = false;
-                } else if (arg.equalsIgnoreCase("-solver-time-limit")) {
-                    try {
-                        MIP_SOLVER_TIME_LIMIT_MINUTES = Integer.parseInt(args[++a]);
-                    } catch (NumberFormatException e) {
-                        usage(2, "Failed to set time limit for MIP solver: " + args[a] + " is not a valid integer");
-                    }
-
-                } else if (arg.equalsIgnoreCase("-orphans")) {
-                    REMOVE_INDEL_ORPHANS = false;
-                } else if (arg.equalsIgnoreCase("-help") || arg.equalsIgnoreCase("h")) {
-                    usage();
-                } else {
-                    usage(5, "Unknown option or missing required argument: \"" + args[a] + "\"");
+            if (opt(arg, "a", "aln")) {
+                ALIGNMENT = requireValue(args, ++a);
+            } else if (opt(arg, "n", "nwk")) {
+                NEWICK = requireValue(args, ++a);
+            } else if (opt(arg, "o", "output-folder")) {
+                OUTPUT = requireValue(args, ++a);
+            } else if (opt(arg, "i", "input-folder")) {
+                INPUT = requireValue(args, ++a);
+            } else if (opt(arg, "pre", "prefix")) {
+                PREFIX = requireValue(args, ++a);
+            } else if (opt(arg, "rf", "rates-file")) {
+                RATESFILE = requireValue(args, ++a);
+            } else if (opt(arg, null, "seed")) {
+                SEED = parseInt(requireValue(args, ++a), arg);
+            } else if (opt(arg, "j", "joint")) {
+                MODE = Inference.JOINT;
+            } else if (opt(arg, null, "random-rates")) {
+                RANDOM_RATES = true;
+            } else if (opt(arg, null, "simple-rates")) {
+                SIMPLE_RATES = true;
+            } else if (opt(arg, null, "seq-rates")) {
+                SEQ_RATES = true;
+            } else if (opt(arg, null, "col-rates")) {
+                COL_RATES = true;
+            } else if (opt(arg, "m", "marginal")) {
+                MODE = Inference.MARGINAL;
+                MARG_NODE = parseAncestorNumber(requireValue(args, ++a),
+                        "Tip: perform joint reconstruction first to check branch point numbering in tree.");
+            } else if (opt(arg, null, "onlyindel")) {
+                MODE = null;
+                ONLYINDEL = true;
+            } else if (opt(arg, "s", "substitution-model")) {
+                setSubstitutionModel(requireValue(args, ++a));
+            } else if (opt(arg, "indel", "indel-method")) {
+                String method = requireValue(args, ++a);
+                int idx = indexOfIgnoreCase(INDELS, method);
+                if (idx < 0) {
+                    usage(3, method + " is not a valid indel approach for option --indel-method");
                 }
+                INDEL_IDX = idx;
+            } else if (opt(arg, null, "mip-solver")) {
+                String solver = requireValue(args, ++a);
+                String[] solvers = new String[]{"SCIP", "Gurobi"};
+                int idx = indexOfIgnoreCase(solvers, solver);
+                if (idx < 0) {
+                    usage(3, solver + " is not a valid MIP solver for option --mip-solver");
+                }
+                MIP_SOLVER = solvers[idx];
+            } else if (opt(arg, null, "supported-path")) {
+                String path = requireValue(args, ++a);
+                int idx = indexOfIgnoreCase(SPATH, path);
+                if (idx < 0) {
+                    usage(6, path + " is not a valid method for option --supported-path");
+                }
+                // default supported path approach is that above indexed 0
+                POGraph.SUPPORTED_PATH_DEFAULT = idx;
+            } else if (opt(arg, "sa", "save-as")) {
+                // one or more format names, up to the next option
+                int nFormats = 0;
+                while (a + 1 < args.length && !args[a + 1].startsWith("-")) {
+                    String format = args[++a];
+                    int idx = indexOfIgnoreCase(FORMATS, format);
+                    if (idx < 0) {
+                        usage(1, format + " is not a valid format name for option --save-as");
+                    }
+                    SAVE_AS_IDX[idx] = true;
+                    nFormats++;
+                }
+                if (nFormats == 0) {
+                    usage(1, "Option " + arg + " needs at least one format (" + String.join(", ", FORMATS) + ")");
+                }
+                SAVE_AS = true;
+            } else if (opt(arg, null, "save-all")) {
+                // every format that can be produced in a normal run. TREES (not available for marginal
+                // reconstruction) and POAG (only with --save-poag) have to be requested explicitly.
+                for (int i = 0; i < TREES; i++) {
+                    SAVE_AS_IDX[i] = true;
+                }
+                SAVE_ALL = true;
+                SAVE_AS = true;
+            } else if (opt(arg, null, "save-tree")) {
+                BYPASS = true;
+                SAVE_AS = true;
+                SAVE_AS_IDX[TREE] = true;
+            } else if (opt(arg, null, "save-poag")) {
+                MARG_NODE = 0; // default is the root, N0
+                BYPASS = true;
+                SAVE_AS = true;
+                SAVE_AS_IDX[POAG] = true;
+                // the ancestor is optional
+                if (a + 1 < args.length && !args[a + 1].startsWith("-")) {
+                    MARG_NODE = parseAncestorNumber(args[++a],
+                            "Tip: use option --save-tree to check branch point numbering in tree.");
+                }
+            } else if (opt(arg, null, "exclude-noedge")) {
+                RECODE_NULL = false;
+            } else if (opt(arg, null, "include-extants")) {
+                INCLUDE_EXTANTS = true;
+            } else if (opt(arg, "ef", "empirical-freqs")) {
+                EMPIRICAL_FREQS_FILE = requireValue(args, ++a);
+            } else if (opt(arg, "t", "threads")) {
+                NTHREADS = parsePositiveInt(requireValue(args, ++a), arg);
+            } else if (opt(arg, null, "gamma-cat")) {
+                NUM_GAMMA_CATEGORIES = parsePositiveInt(requireValue(args, ++a), arg);
+            } else if (opt(arg, null, "nogap")) {
+                GAPPY = false;
+            } else if (opt(arg, null, "verbose")) {
+                VERBOSE = true;
+            } else if (opt(arg, null, "time")) {
+                TIME = true;
+            } else if (opt(arg, null, "nonibble")) {
+                NIBBLE = false;
+            } else if (opt(arg, null, "solver-time-limit")) {
+                MIP_SOLVER_TIME_LIMIT_MINUTES = parsePositiveInt(requireValue(args, ++a), arg);
+            } else if (opt(arg, null, "orphans")) {
+                REMOVE_INDEL_ORPHANS = false;
+            } else {
+                usage(5, "Unknown option: \"" + arg + "\"");
             }
         }
     }
@@ -670,6 +719,9 @@ public class GRASP {
      * Check that the command line arguments are valid and set up the substitution model and output formats
      */
     private static void checkArgsValid() {
+
+        if (ONLYINDEL)
+            MODE = null; // --onlyindel overrides -j/--joint and -m/--marginal, whatever their order
 
         if (OUTPUT == null)
             OUTPUT = INPUT == null ? "." : INPUT;
@@ -691,6 +743,10 @@ public class GRASP {
 
         if (TrAVIS.TRAVIS_FORMATS[TRAVIS_FORMAT_IDX].equalsIgnoreCase("CLUSTAL")) // Clustal files can only be "gappy"
             GAPPY = true;
+
+        checkReadable(ALIGNMENT, false, "alignment file (--aln)");
+        checkReadable(NEWICK, false, "tree file (--nwk)");
+        checkReadable(INPUT, true, "input folder (--input-folder)");
 
         if (!RUN_TRAVIS) {
             if (ALIGNMENT == null && INPUT == null)
@@ -725,13 +781,24 @@ public class GRASP {
         }
     }
 
-    private static void setFilePrefix() {
-        int idx2 = ALIGNMENT == null ? 0 : ALIGNMENT.lastIndexOf(".");
-        if (idx2 == -1)
-            idx2 = ALIGNMENT.length();
-        int idx1 = ALIGNMENT == null ? 0 : ALIGNMENT.lastIndexOf("/") + 1;
-        PREFIX = ALIGNMENT == null ? "" : ALIGNMENT.substring(idx1, idx2);
+    /** Fail early, with a clear message, if a file or folder given on the command line does not exist. */
+    private static void checkReadable(String path, boolean isFolder, String what) {
+        if (path == null)
+            return;
+        File f = new File(path);
+        if (isFolder ? !f.isDirectory() : !f.isFile())
+            fail(2, "Cannot find " + what + ": " + path);
+    }
 
+    /** Default output prefix: the alignment file name without its folder or extension. */
+    private static void setFilePrefix() {
+        if (ALIGNMENT == null) {
+            PREFIX = "";
+            return;
+        }
+        String name = new File(ALIGNMENT).getName();
+        int dot = name.lastIndexOf('.');
+        PREFIX = dot > 0 ? name.substring(0, dot) : name;
     }
 
     private static void checkEmpiricalFreqsFile() {
@@ -800,9 +867,9 @@ public class GRASP {
     private static void setOutputFormats() {
 
         if (!SAVE_AS && MODE == Inference.JOINT) { // set default files to save for joint
-            SAVE_AS_IDX[0] = SAVE_AS_IDX[3] = true;
+            SAVE_AS_IDX[FASTA] = SAVE_AS_IDX[TREE] = true;
         } else if (!SAVE_AS && MODE == Inference.MARGINAL) { // set default files to save for marginal
-            SAVE_AS_IDX[1] = SAVE_AS_IDX[3] = true;
+            SAVE_AS_IDX[DISTRIB] = SAVE_AS_IDX[TREE] = true;
         }
 
         for (int i = 0; i < SAVE_AS_IDX.length; i++) {
@@ -829,46 +896,48 @@ public class GRASP {
 
     private static Prediction setupIndelPrediction() {
         Prediction indelpred = null;
-            try {
-                indelpred = Prediction.load(INPUT + "/" + ASRFILE);
-            } catch (ASRRuntimeException e) {
-                usage(7, "Prediction failed to load: " + e.getMessage());
-            } catch (IOException e) {
-                usage(2, "Failed to read + " + INPUT + "/" + ASRFILE + ": "  + e.getMessage());
-            }
+        try {
+            indelpred = Prediction.load(INPUT + "/" + ASRFILE);
+        } catch (ASRRuntimeException e) {
+            usage(7, "Prediction failed to load: " + e.getMessage());
+        } catch (IOException e) {
+            usage(2, "Failed to read + " + INPUT + "/" + ASRFILE + ": "  + e.getMessage());
+        }
 
         return indelpred;
     }
 
     private static Prediction performIndelInference(POGTree pogtree,
-                                              EnumSeq.Alignment<Enumerable> aln) {
+                                                    EnumSeq.Alignment<Enumerable> aln) {
         return switch (INDEL_IDX) {
             case BEP -> Prediction.PredictByBidirEdgeParsimony(pogtree);
-            case BEPML -> Prediction.PredictByBidirEdgeMaxLhood(pogtree);
+            case BEML -> Prediction.PredictByBidirEdgeMaxLhood(pogtree);
             case SICP -> Prediction.PredictBySICP(pogtree);
             case SICML -> Prediction.PredictBySICML(pogtree);
             case PSP -> Prediction.PredictByParsimony(pogtree);
             case PSML -> Prediction.PredictByMaxLhood(pogtree);
-            case SCIP, GUROBI -> Prediction.PredictByMIP(pogtree, aln, INDELS[INDEL_IDX], MODELS[MODEL_IDX],
-                    GRASP.NTHREADS, GRASP.DISTANCE_BASED_MIP, GRASP.VERBOSE, GRASP.MIP_SOLVER_TIME_LIMIT_MINUTES);
+            case MIP -> Prediction.PredictByMIP(pogtree, aln, MIP_SOLVER, MODELS[MODEL_IDX],
+                    GRASP.NTHREADS, GRASP.VERBOSE, GRASP.MIP_SOLVER_TIME_LIMIT_MINUTES);
             default -> null;
         };
     }
 
     private static void performColumnInference(Prediction indelpred) {
-        if (MODE == Inference.JOINT)
+        if (MODE == Inference.JOINT) {
             indelpred.getJoint(MODEL, RATES);
-        else if (MODE == Inference.MARGINAL) {
+        } else if (MODE == Inference.MARGINAL) {
             if (indelpred.getTree().getIndex(MARG_NODE) < 0)
                 usage(2, MARG_NODE + " is not a valid ancestor number");
             indelpred.getMarginal(MARG_NODE, MODEL, RATES);
-        } else if (ONLYINDEL) {
-            try  {
-                indelpred.saveIndelSolutionAsFasta(OUTPUT, PREFIX);
-            } catch (IOException e) {
-                usage(2, "Failed to read or write files: " + e.getMessage());
-            }
+        }
+    }
 
+    /** --onlyindel: save the inferred indel history as FASTA, without inferring characters. */
+    private static void saveIndelSolution(Prediction indelpred) {
+        try {
+            indelpred.saveIndelSolutionAsFasta(OUTPUT, PREFIX);
+        } catch (IOException e) {
+            usage(2, "Failed to read or write files: " + e.getMessage());
         }
     }
 
@@ -882,7 +951,7 @@ public class GRASP {
                 }
                 ancestors[(Integer) entry.getKey()] = entry.getValue();
             }
-        } catch (NumberFormatException exc) {
+        } catch (ClassCastException exc) { // ancestor labels are not integers
             int ii = 0;
             for (Map.Entry<Object, POGraph> entry : pogs.entrySet())
                 ancestors[ii++] = entry.getValue();
@@ -892,7 +961,7 @@ public class GRASP {
     }
 
     public static void extractAncestralSequences(Object[][] ancseqs_gappy, Object[][] ancseqs_nogap,
-                                                  Map<Object, POGraph> pogs, Prediction indelpred, String[] ancnames) {
+                                                 Map<Object, POGraph> pogs, Prediction indelpred, String[] ancnames) {
 
         int ii = 0;
         try {
@@ -908,7 +977,8 @@ public class GRASP {
                 ancseqs_nogap[(Integer) entry.getKey()] = indelpred.getSequence(entry.getKey(), MODE, false);
                 ii++;
             }
-        } catch (NumberFormatException exc) {
+        } catch (ClassCastException exc) { // ancestor labels are not integers
+            ii = 0;
             for (Map.Entry<Object, POGraph> entry : pogs.entrySet()) {
                 ancnames[ii] = "N" + entry.getKey().toString();
                 ancseqs_gappy[ii] = indelpred.getSequence(entry.getKey(), MODE, true);
@@ -930,12 +1000,14 @@ public class GRASP {
                 switch (i) {
                     case FASTA: // FASTA
                         if (!BYPASS && MODE != null) {
-                            saveGraspOutputAsFasta(ancnames, ancseqs_nogap, ancseqs_gappy);
+                            saveGraspOutputAsFasta(ancnames, ancseqs_nogap, ancseqs_gappy, aln);
                         }
                         break;
                     case DISTRIB:
                         if (!BYPASS && MODE == Inference.MARGINAL) { // must be true for this format
                             saveGraspOutputAsDistrib(indelpred);
+                        } else if (!BYPASS && !SAVE_ALL) {
+                            System.err.println("WARNING: DISTRIB is only available for marginal reconstruction (--marginal); skipped");
                         }
                         break;
                     case CLUSTAL:
@@ -952,7 +1024,7 @@ public class GRASP {
                         }
                         break;
                     case DOT:
-                        if (!BYPASS) {
+                        if (!BYPASS && ancestors != null) {
                             saveGraspOutputAsDOT(ancestors);
                         }
                         break;
@@ -976,36 +1048,70 @@ public class GRASP {
 
 
     private static void saveGraspOutputAsFasta(String[] ancnames, Object[][] ancseqs_nogap,
-                                               Object[][] ancseqs_gappy) throws IOException {
-        FastaWriter fw = null;
+                                               Object[][] ancseqs_gappy,
+                                               EnumSeq.Alignment<Enumerable> aln) throws IOException {
+        File file;
         if (MODE == Inference.MARGINAL) // just one sequence
-            fw = new FastaWriter(new File(OUTPUT, PREFIX + "_N" + MARG_NODE + ".fa"));
+            file = new File(OUTPUT, PREFIX + "_N" + MARG_NODE + ".fa");
         else if (MODE == Inference.JOINT)
-            fw = new FastaWriter(new File(OUTPUT, PREFIX + "_ancestors.fa"));
-        if (GAPPY)
-            fw.save(ancnames, ancseqs_gappy);
+            file = new File(OUTPUT, PREFIX + "_ancestors.fa");
         else
-            fw.save(ancnames, ancseqs_nogap);
-        fw.close();
+            return; // no ancestors to save
+
+        String[] names = ancnames;
+        Object[][] seqs = GAPPY ? ancseqs_gappy : ancseqs_nogap;
+
+        if (INCLUDE_EXTANTS) {
+            if (aln == null) {
+                System.err.println("WARNING: --include-extants needs the alignment, which is not loaded when "
+                        + "--input-folder is used; extants not included");
+            } else {
+                int nAnc = names.length;
+                int nExt = aln.getHeight();
+                String[] allNames = Arrays.copyOf(names, nAnc + nExt);
+                Object[][] allSeqs = Arrays.copyOf(seqs, nAnc + nExt);
+                for (int i = 0; i < nExt; i++) {
+                    allNames[nAnc + i] = aln.getEnumSeq(i).getName();
+                    allSeqs[nAnc + i] = extantResidues(aln.getEnumSeq(i));
+                }
+                names = allNames;
+                seqs = allSeqs;
+            }
+        }
+
+        FastaWriter fw = new FastaWriter(file);
+        try {
+            fw.save(names, seqs);
+        } finally {
+            fw.close();
+        }
+    }
+
+    /** One entry per alignment column (null for a gap), or only the residues if --nogap. */
+    private static Object[] extantResidues(EnumSeq.Gappy seq) {
+        List<Object> residues = new ArrayList<>();
+        for (int j = 0; j < seq.length(); j++) {
+            Object r = seq.get(j);
+            if (r != null || GAPPY)
+                residues.add(r);
+        }
+        return residues.toArray();
     }
 
     private static void saveGraspOutputAsDistrib(Prediction indelpred) throws IOException {
         EnumDistrib[] d = indelpred.getMarginal(MARG_NODE, MODEL, RATES);
         if (d != null) {
             Object[][] m = new Object[d.length + 1][];
+            m[0] = new Object[MODEL.getDomain().size() + 1]; // header row
+            m[0][0] = "Index";
+            for (int jj = 0; jj < m[0].length - 1; jj++)
+                m[0][jj + 1] = MODEL.getDomain().get(jj);
             for (int j = 0; j < d.length; j++) {
                 if (d[j] != null) {
                     m[j + 1] = new Object[MODEL.getDomain().size() + 1];
                     m[j + 1][0] = j + 1;
-                    if (m[0] == null) {
-                        m[0] = new Object[MODEL.getDomain().size() + 1];
-                        m[0][0] = "Index";
-                    }
-                    for (int jj = 0; jj < m[j + 1].length - 1; jj++) {
+                    for (int jj = 0; jj < m[j + 1].length - 1; jj++)
                         m[j + 1][jj + 1] = d[j].get(jj);
-                        if (m[0][jj + 1] == null)
-                            m[0][jj + 1] = MODEL.getDomain().get(jj);
-                    }
                 }
             }
             for (int j = 0; j < d.length; j++) {
