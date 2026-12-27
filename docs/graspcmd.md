@@ -40,7 +40,7 @@ It can save:
 | **Bi-directional edge (BE)** — *default* | Efficient; can represent ambiguous indel histories in a single POG |
 | **Mixed Integer Programming (MIP)** | More conservative and computationally heavier, but guarantees a globally optimal solution across all sites simultaneously |
 
-On top of BE and MIP, indels can also be coded as **Position Specific (PS)** or **Simple Indel Coding (SIC)**, and inferred by **Parsimony (P)** or **Maximum Likelihood (ML)** — six combined methods in total, plus the two MIP solvers, **SCIP** and **Gurobi** (same optimal answer; Gurobi is commercial and substantially faster).
+On top of BE and MIP, indels can also be coded as **Position Specific (PS)** or **Simple Indel Coding (SIC)**, and inferred by **Parsimony (P)** or **Maximum Likelihood (ML)** — six combined methods in total, plus the two MIP solvers, **SCIP** and **Gurobi** (both reach the same optimum; Gurobi is substantially faster, but its free academic licence is for non-commercial use only — see [MIP Indel Inference](#mip-indel-inference)).
 
 > Under 1,000 sequences usually finishes in under 10 minutes. Up to ~10,000 sequences is doable on a server (a "gappy" alignment slows things down). A clean alignment can run on a modern laptop with 16GB RAM in under a day.
 
@@ -48,7 +48,7 @@ On top of BE and MIP, indels can also be coded as **Position Specific (PS)** or 
 
 ## Quick Setup — Download & Run
 
-1. **Install Java 11+.** Any OS works — macOS, Windows, Linux.
+1. **Install Java 17+.** Any OS works — macOS, Windows, Linux.
 2. **Download the jar** from the [bnkit releases page](https://github.com/bodenlab/bnkit/releases).
 3. **Sanity-check it:**
 
@@ -62,7 +62,7 @@ On top of BE and MIP, indels can also be coded as **Position Specific (PS)** or 
 
 ## Building from Source — Maven
 
-1. Clone [bnkit](https://github.com/bodenlab/bnkit) in full. (JUnit 5 is only needed if you're a developer running the test suite.)
+1. Clone [bnkit](https://github.com/bodenlab/bnkit) in full. Needs **JDK 17+**. (JUnit 6 is only needed if you're a developer running the test suite.)
 2. Confirm Maven is installed:
 
    ```console
@@ -143,10 +143,41 @@ grasp --aln 500_2112_dhad_18032019.aln \
 
 By default GRASP uses **bi-directional edge parsimony (BEP)** — fast and accurate on large datasets, but the paths through ancestral sequences are not guaranteed to be optimal. **MIP** considers every site and branchpoint under one objective function to guarantee a globally optimal solution.
 
+Select it with `--indel-method MIP`, and choose the solver with `--mip-solver`:
+
 | Solver | Type | Notes |
 |---|---|---|
-| **SCIP** | Open-source, bundled | Use `--indel-method SCIP` — no extra install needed |
-| **Gurobi** | Commercial | Substantially faster, handles very large datasets. Free academic licenses at [gurobi.com](https://www.gurobi.com/). Install per [Gurobi's setup guide](https://support.gurobi.com/hc/en-us/articles/14799677517585-Getting-Started-with-Gurobi-Optimizer), then use `--indel-method Gurobi` — GRASP auto-detects it |
+| **SCIP** *(default)* | Open-source, bundled | `--mip-solver SCIP` — no extra install needed. Always runs on a single thread, whatever `--threads` is set to |
+| **Gurobi** | Commercial | `--mip-solver Gurobi` — substantially faster, handles very large datasets. Needs a Gurobi licence: free [academic licences](https://www.gurobi.com/academics) are for non-commercial use (see below). Install per [Gurobi's setup guide](https://support.gurobi.com/hc/en-us/articles/14799677517585-Getting-Started-with-Gurobi-Optimizer); GRASP auto-detects it |
+
+**Choosing a solver.** Both solvers solve exactly the same model and reach the same optimal objective value, so the choice is about speed and licensing, not the quality of the answer. (If several ancestral histories tie for the optimum, the two solvers may return different ones with the same score.)
+
+- **Gurobi** is much faster on large problems. Its free academic licences are meant for non-commercial use — teaching, coursework and academic research — and are available to students, staff and faculty of accredited institutions, as set out on [Gurobi's academic page](https://www.gurobi.com/academics). 
+- **SCIP** is open source and bundled with GRASP (i.e. no separate installation step), so it needs no licence from a third party and has no such restriction. However, it is slower and does not support multi-threading.
+
+```console
+grasp --aln family.aln --nwk family.nwk --indel-method MIP --mip-solver Gurobi --threads 8
+```
+
+### What the MIP optimises
+
+For every ancestor and every alignment site, the model decides whether the site holds a residue or a gap. It minimises the sum of three costs over the whole tree at once:
+
+| Cost | What it penalises |
+|---|---|
+| **Difference** | Each site where an ancestor and a neighbouring node (parent or child) disagree. Runs of sites that always occur together are treated as one block and weighted by its length. Each difference costs 0.2 |
+| **Gap opening** | Each place where a gap starts or ends along a branch. The cost is `log(1 + 1/t)` for branch length `t` (floored at 1e-6), divided by the median of this value over all branches, so a branch of typical length costs 1 |
+| **Edge support** | Using an edge between two sites that the extant sequences make unlikely. Edge costs are `-log p`, where `p` comes from a distance-weighted vote of all extant sequences (near relatives count for more). The two kernel parameters, `tau` (how fast votes fade with distance in tree hops) and `alpha` (a pseudo-count), are fitted to the data by hiding each leaf in turn and predicting its edges from the others. With fewer than 4 sequences fixed defaults are used (`tau = 1`, `alpha = 0.05`). Each edge is charged how much worse it is than the best edge leaving the same site |
+
+Residues follow a **single-insertion** rule: each column's residue is inserted once, on the branch above the most recent common ancestor of the sequences that have it. Nodes outside that subtree cannot hold the residue, and inside it a residue can be lost but never regained. Columns that are all gaps are ignored.
+
+The 0.2 difference weight and the edge-support weight (1.0) are fixed in the code.
+
+### Time limit and output
+
+- `--solver-time-limit <minutes>` (default 720). When the limit is reached, the best solution found so far is used.
+- **Fallback to BEP.** If the solver finds no solution (the time limit runs out before a feasible solution is found, or the model is infeasible), GRASP prints `Defaulting to bi-directional edge parsimony for indel inference` and carries on with BEP instead.
+- With `--verbose`, GRASP prints the fitted kernel parameters and, after solving, the value of each of the three costs next to the solver's objective.
 
 ---
 
@@ -169,8 +200,11 @@ Site    Rate
 **Indel inference method** — `--indel-method <methodname>`
 Default `BEP`. See the [method table](#indel-methods) below.
 
+**MIP solver** — `--mip-solver <SCIP|Gurobi>`
+Only used with `--indel-method MIP`. Default `SCIP`. See [MIP Indel Inference](#mip-indel-inference).
+
 **Substitution model** — `--substitution-model <modelname>`
-Default `JTT`. `Dayhoff`, `LG`, `WAG`, `Q.PFAM` also available for protein; `JC` and `Yang` for DNA.
+Default `JTT`. `Dayhoff`, `LG`, `WAG`, `QPFAM` also available for protein; `JC` and `Yang` for DNA.
 
 **Empirical base frequencies** — `--empirical-freqs <filename>`
 TSV of stationary character frequencies:
@@ -205,23 +239,37 @@ Default `4`. More threads only help up to a point.
 | `-i, --input-folder` | Skip indel inference; load a prior reconstruction |
 | `-pre, --prefix` | Stub prepended to result filenames (default: alignment file's prefix) |
 | `-sa, --save-as` | Which output formats to generate (see [table](#output-formats)) |
-| `--save-all` | Generate every output format |
+| `--save-all` | Generate `FASTA`, `CLUSTAL`, `TREE`, `DISTRIB`, `ASR` and `DOT`. `TREES` and the POAG output (`--save-poag`) are only saved when requested |
 | `-rf, --rates-file` | Position-specific substitution rates (recommended for diverse/distant trees) |
 | `-ef, --empirical-freqs` | Stationary character frequencies for the substitution model |
-| `-j` / `-m <branchpoint-id>` | Joint reconstruction (default) or marginal at a specific branchpoint |
-| `--onlyindel` | Skip character-state inference; infer indels only |
-| `--include-extants` | Include extants in output files, where the format allows |
-| `--nogap` | Exclude the gap character from output, where allowed |
+| `-j` / `-m <branchpoint-id>` | Joint reconstruction (default) or marginal at a specific branchpoint (`3` or `N3`) |
+| `-s, --substitution-model` | Substitution model (default `JTT`) |
+| `-t, --threads <number>` | Number of threads (default 4, must be positive) |
+| `--onlyindel` | Skip character-state inference; infer indels only and save the indel solution as FASTA. Overrides `-j` / `-m`, whatever their order on the command line |
+| `--include-extants` | Also write the extant sequences to the FASTA output (gapped, or ungapped with `--nogap`). Not available with `--input-folder`, which does not load the alignment |
+| `--nogap` | Exclude the gap character from FASTA output |
 | `--nonibble` | Keep POG indices that can't form a start-to-end path (don't trim them) |
 | `--orphans` | Keep orphaned indel trees (don't remove them) |
 | `--exclude-noedge` | Remove "non-existing edge" as a parsimony option in BEP |
-| `--solver-time-limit` | Minutes before the MIP solver gives up and falls back to BEP |
+| `--mip-solver <SCIP\|Gurobi>` | Solver used by `--indel-method MIP` (default `SCIP`) |
+| `--solver-time-limit <minutes>` | Maximum time the MIP solver may run (default 720). The best solution found is used; if none was found, GRASP falls back to BEP |
+| `--gamma-cat <number>` | Number of discrete gamma categories for indel rates (default 20) |
+| `--random-rates`, `--simple-rates`, `--seq-rates`, `--col-rates` | Experimental indel-rate options (in development) |
 | `--supported-path` | `DIJKSTRA` (default) or `ASTAR` |
 | `--save-tree` | Skip inference; re-save the tree with GRASP's depth-first ancestor labels (starting `N0`) |
-| `--save-poag { branchpoint-id }` | Skip inference; save the input alignment as a POAG under a given ancestor (default `N0`) |
+| `--save-poag [branchpoint-id]` | Skip inference; save the input alignment as a POAG under a given ancestor (default `N0`) |
 | `--seed` | Random seed |
-| `--verbose` / `--time` | Print progress / print total runtime |
+| `--verbose` / `--time` | Print progress (for MIP: kernel parameters and cost breakdown) / print total runtime |
 | `-h, --help` | Print help |
+
+### Command-line behaviour
+
+- Short options use one dash (`-a`) and long options two (`--aln`). Option names, and values such as method, solver, model and format names, are not case-sensitive.
+- An option that needs a value but is last on the line, or is followed by another option, is an error. So are numbers that are not numbers, or not positive (threads, time limit, gamma categories).
+- A word that is not an option and not the value of one is an error, rather than being silently ignored.
+- `--save-as` takes one or more formats and needs at least one.
+- `-h` / `--help` always prints the full help, whatever else is on the line. Other errors print the message and point to `--help`.
+- The alignment, tree and input folder are checked to exist before anything is loaded.
 
 ### Indel methods
 
@@ -233,10 +281,9 @@ Default `4`. More threads only help up to a point.
 | `SICML` | Simple indel-coding, maximum likelihood (uniform model) |
 | `PSP` | Position-specific, maximum parsimony |
 | `PSML` | Position-specific, maximum likelihood (uniform model) |
-| `SCIP` | Globally optimal, distance-sensitive parsimony via open-source [SCIP](https://www.scipopt.org/). No multi-threading support |
-| `Gurobi` | Same guarantee as SCIP, via commercial Gurobi solver — requires local install |
+| `MIP` | Globally optimal parsimony-based indel history, using an edge-support-weighted objective (see [MIP Indel Inference](#mip-indel-inference)). Choose the solver with `--mip-solver` (`SCIP` default, or `Gurobi`, which needs a local install) |
 
-> Append `*` to a method name for a less conservative setting (where available), or a simple gap-opening penalty of 2 for MIP solvers.
+Method names are matched exactly (ignoring case).
 
 ### Substitution models
 
@@ -254,18 +301,22 @@ Default `4`. More threads only help up to a point.
 
 | Format | Contains |
 |---|---|
-| `FASTA` | Most-preferred-path sequences per ancestor, gapped or not |
+| `FASTA` | Most-preferred-path sequences per ancestor, gapped or not; with `--include-extants` the extant sequences follow |
 | `CLUSTAL` | Most-preferred-path sequences per ancestor, gapped |
 | `TREE` | Phylogenetic tree with ancestor nodes labelled |
 | `DISTRIB` | Per-position character distributions (marginal reconstruction only), indexed by POG |
 | `ASR` | Full reconstruction as JSON — POGs of ancestors + extants, and tree (`ASR.json`) |
 | `DOT` | Ancestor partial-order graphs in DOT format (view with GraphViz) |
-| `TREES` | Position-specific trees with ancestor states labelled |
+| `TREES` | Position-specific trees with ancestor states labelled (not available for marginal reconstruction) |
+
+The POAG (partial-order alignment graph of the input alignment) is written by `--save-poag`, not by `--save-as`.
+
+`--save-as DISTRIB` needs marginal reconstruction (`-m`); in joint mode it is skipped with a warning.
 
 ### Full usage synopsis
 
 ```text
-Usage: asr.GRASP 
+Usage: asr.GRASP
         [-a | --aln <filename>]
         [-n | --nwk <filename>]
         {-o | --output-folder <foldername>}
@@ -277,13 +328,17 @@ Usage: asr.GRASP
         {-t | --threads <number>}
         {-j | --joint (default)}
         {-m | --marginal <branchpoint-id>}
-        {--indel-method <methodname>}   (BEP default, BEML, SICP, SICML, PSP, PSML, SCIP, Gurobi)
+        {--indel-method <methodname>}   (BEP default, BEML, SICP, SICML, PSP, PSML, MIP)
         {--supported-path <methodname>} (DIJKSTRA default, ASTAR)
-        {--nogap} {--seed <seed>} {--nonibble} {--exclude-noedge}
+        {--mip-solver <SCIP (default)|Gurobi>}
+        {--solver-time-limit <minutes>} (default 720)
+        {--gamma-cat <number>} (default 20)
+        {--nogap} {--include-extants} {--seed <seed>} {--nonibble} {--orphans} {--exclude-noedge}
+        {--onlyindel}
         {--save-as <list-of-formats>}   (FASTA CLUSTAL TREE DISTRIB ASR DOT TREES)
         {--save-all}
         {--save-tree}
-        {--save-poag { <branchpoint-id> }}
+        {--save-poag {<branchpoint-id>}}
         {--time} {--verbose} {--help}
 ```
 
@@ -297,7 +352,7 @@ jar file. This is especially useful for debugging and development. The following
 1. **File → New → Project From Version Control** — URL: `http://github.com/bodenlab/bnkit`
 2. **Run → Edit Configurations → `+` → Application** — name it (e.g. *GRASP*), set main class to `asr.GRASP`
 3. **Run it** — green arrow, `Ctrl-R`, or Run → Run GRASP
-4. **Fix the SDK if needed** — requires Java 11+ in project settings
+4. **Fix the SDK if needed** — requires Java 17+ in project settings
 5. **Add CLI arguments** — Run → Edit Configurations → "Program arguments" textbox
 
 ---

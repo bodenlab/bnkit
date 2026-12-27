@@ -109,7 +109,7 @@ public class GRASP {
                 "\t--nonibble de-activates the removal of indices in partial order graphs that cannot form a path from start to end\n" +
                 "\t--orphans de-activates the removal of orphaned indel trees\n" +
                 "\t--exclude-noedge removes non-existing edge as an option for parsimony in BEP\n" +
-                "\t--solver-time-limit the maximum time the MIP solver may run for, in minutes (default 720). The best solution found so far is used;\n\t\tif none was found in time, GRASP stops with an error\n" +
+                "\t--solver-time-limit the maximum time the MIP solver may run for, in minutes (default 720). The best solution found so far is used;\n\t\tif none was found in time, GRASP will infer indels with BEP\n" +
                 "\t--random-rates, --simple-rates, --seq-rates and --col-rates are experimental indel-rate options (in development)\n" +
                 "\t--verbose prints out information about steps undertaken, and --time the time it took to finish\n" +
                 "\t-h (or --help) will print out this screen\n");
@@ -750,9 +750,9 @@ public class GRASP {
 
         if (!RUN_TRAVIS) {
             if (ALIGNMENT == null && INPUT == null)
-                usage(3, "Must specify alignment (--aln <CLUSTAL or FASTA file>) or previously saved folder (--input-folder <folder>");
+                usage(3, "Must specify alignment (--aln <CLUSTAL or FASTA file>) or previously saved folder (--input-folder <folder>)");
             else if (NEWICK == null && INPUT == null)
-                usage(4, "Must specify phylogenetic tree (Newick file) or previously saved folder (--input-folder <folder>");
+                usage(4, "Must specify phylogenetic tree (Newick file) or previously saved folder (--input-folder <folder>)");
         } else {
             if (LEARN && (ALIGNMENT == null || NEWICK == null)) {
                 TrAVIS.usage(2, "Must specify alignment (--aln) and tree (--nwk) to learn parameters");
