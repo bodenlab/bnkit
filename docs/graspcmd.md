@@ -2,7 +2,7 @@
 
 # GRASP — Command-Line Interface
 
-`version 22-Nov-2026`
+`version 27-Dec-2026`
 
 </div>
 
