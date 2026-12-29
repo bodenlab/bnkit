@@ -45,7 +45,7 @@ Two tools currently build on `bnkit`, for two different kinds of analysis:
 
 ## Quick Start
 
-1. **Install Java 11+** — any OS works.
+1. **Install Java 17+** — any OS works.
 2. **Get a jar** — download pre-built jars for GRASP and TreeGazer from the [releases page](https://github.com/bodenlab/bnkit/releases).
 
 Want the latest code instead? Clone this repo and build it yourself:
@@ -55,10 +55,9 @@ Want the latest code instead? Clone this repo and build it yourself:
 
 ---
 
-## bnkit is part of [GRASP-suite](https://github.com/bodenlab/GRASP-suite)
+## bnkit is part of GRASP-suite
 
-Funded by the Australian Research Council, `bnkit`'s inference engine has been bundled with phylogenetic analysis code. The `asr` package in particular interfaces with services for **ancestral sequence reconstruction (ASR)** — [GRASP](https://github.com/bodenlab/GRASP) implements a web server around it.
-
-The portal for everything GRASP-related: **[github.com/bodenlab/GRASP-suite](https://github.com/bodenlab/GRASP-suite)**
-
+Funded by the Australian Research Council, `bnkit`'s inference engine has been bundled with phylogenetic analysis code. 
+The `asr` package in particular interfaces with services for **ancestral sequence reconstruction (ASR)** — [GRASP](https://github.com/bodenlab/GRASP) 
+implements a web server around it.
 ---
